@@ -5,8 +5,8 @@
 
 #include "app.h"
 #include "apple_keyboard.h"
-#include "apple_trackpad.h"
 #include "apple_mouse.h"
+#include "apple_trackpad.h"
 #include "hid_device_map.h"
 #include "hid_report_policy.h"
 #include "hid_transport_runtime.h"
@@ -3231,17 +3231,32 @@ static bool app_replay_test_mouse_recognition(void) {
     uint8_t len = 0U;
     return app_replay_expect_true(
         apple_mouse_is_supported(0x05ACU, 0x030DU)
-        && apple_mouse_is_supported(0x05ACU, 0x0269U)
-        && apple_mouse_is_supported(0x05ACU, 0x0323U)
-        && !apple_mouse_is_supported(0x05ACU, 0x0324U)
-        && !apple_mouse_is_supported(0x1234U, 0x0323U)
-        && apple_mouse_mt_enable_report(0x030DU, &report_id, payload, &len)
-        && report_id == 0xD7U && len == 1U && payload[0] == 1U
-        && apple_mouse_mt_enable_report(0x0323U, &report_id, payload, &len)
-        && report_id == 0xF1U && len == 2U && payload[0] == 2U && payload[1] == 1U
-        && apple_mouse_mt_enable_report(0x0269U, &report_id, payload, &len)
-        && report_id == 0xF1U && len == 2U
-        && !apple_mouse_mt_enable_report(0x0324U, &report_id, payload, &len),
+            && apple_mouse_is_supported(0x05ACU, 0x0269U)
+            && apple_mouse_is_supported(0x05ACU, 0x0323U)
+            && !apple_mouse_is_supported(0x05ACU, 0x0324U)
+            && !apple_mouse_is_supported(0x1234U, 0x0323U)
+            && apple_mouse_mt_enable_report(0x030DU, &report_id, payload, &len)
+            && report_id
+            == 0xD7U
+            && len
+            == 1U
+            && payload[0]
+            == 1U
+            && apple_mouse_mt_enable_report(0x0323U, &report_id, payload, &len)
+            && report_id
+            == 0xF1U
+            && len
+            == 2U
+            && payload[0]
+            == 2U
+            && payload[1]
+            == 1U
+            && apple_mouse_mt_enable_report(0x0269U, &report_id, payload, &len)
+            && report_id
+            == 0xF1U
+            && len
+            == 2U
+            && !apple_mouse_mt_enable_report(0x0324U, &report_id, payload, &len),
         "Magic Mouse recognition and feature reports"
     );
 }
@@ -3256,10 +3271,30 @@ static bool app_replay_test_mouse2_pointer_and_clicks(void) {
 
     return app_replay_expect_true(
         apple_mouse_process_report(&state, 0x0323U, short_frame, sizeof(short_frame), out, &len)
-        && len == sizeof(expected) && memcmp(out, expected, sizeof(expected)) == 0
-        && apple_mouse_process_report(&state, 0x0269U, long_frame, sizeof(long_frame), out, &len)
-        && len == APPLE_MOUSE_REPORT_LEN && out[1] == 1U
-        && out[2] == 0x00U && out[3] == 0x80U && out[4] == 0xFFU && out[5] == 0x7FU,
+            && len
+            == sizeof(expected)
+            && memcmp(out, expected, sizeof(expected))
+            == 0
+            && apple_mouse_process_report(
+                &state,
+                0x0269U,
+                long_frame,
+                sizeof(long_frame),
+                out,
+                &len
+            )
+            && len
+            == APPLE_MOUSE_REPORT_LEN
+            && out[1]
+            == 1U
+            && out[2]
+            == 0x00U
+            && out[3]
+            == 0x80U
+            && out[4]
+            == 0xFFU
+            && out[5]
+            == 0x7FU,
         "Magic Mouse 2 pointer and click decoding"
     );
 }
@@ -3272,8 +3307,18 @@ static bool app_replay_test_mouse1_pointer(void) {
     const uint8_t frame[] = {0x29U, 0xFFU, 0x2CU, 0x19U, 0U, 0U};
     return app_replay_expect_true(
         apple_mouse_process_report(&state, 0x030DU, frame, sizeof(frame), out, &len)
-        && len == APPLE_MOUSE_REPORT_LEN && out[1] == 1U
-        && out[2] == 0xFFU && out[3] == 0xFEU && out[4] == 0x2CU && out[5] == 1U,
+            && len
+            == APPLE_MOUSE_REPORT_LEN
+            && out[1]
+            == 1U
+            && out[2]
+            == 0xFFU
+            && out[3]
+            == 0xFEU
+            && out[4]
+            == 0x2CU
+            && out[5]
+            == 1U,
         "Magic Mouse 1 signed pointer decoding"
     );
 }
@@ -3291,32 +3336,53 @@ static bool app_replay_test_mouse_scroll(void) {
 
         app_replay_mouse_touch(frame + prefix, -150, -250, 13U, 0x30U);
         if (!apple_mouse_process_report(&state, products[i], frame, frame_len, out, &len)
-            || len != APPLE_MOUSE_REPORT_LEN || out[6] != 0U || out[7] != 0U) {
+            || len
+            != APPLE_MOUSE_REPORT_LEN
+            || out[6]
+            != 0U
+            || out[7]
+            != 0U) {
             return app_replay_expect_true(false, "touch start must not scroll");
         }
         app_replay_mouse_touch(frame + prefix, -120, -190, 13U, 0x40U);
         if (!apple_mouse_process_report(&state, products[i], frame, frame_len, out, &len)
-            || out[6] != 0U || out[7] != 0U) {
+            || out[6]
+            != 0U
+            || out[7]
+            != 0U) {
             return app_replay_expect_true(false, "partial detents must accumulate");
         }
         app_replay_mouse_touch(frame + prefix, -90, -130, 13U, 0x40U);
         if (!apple_mouse_process_report(&state, products[i], frame, frame_len, out, &len)
-            || out[6] != 1U || out[7] != 0U) {
+            || out[6]
+            != 1U
+            || out[7]
+            != 0U) {
             return app_replay_expect_true(false, "dominant vertical detent only");
         }
         app_replay_mouse_touch(frame + prefix, -150, -250, 13U, 0x40U);
         if (!apple_mouse_process_report(&state, products[i], frame, frame_len, out, &len)
-            || out[6] != 0xFFU || out[7] != 0U) {
+            || out[6]
+            != 0xFFU
+            || out[7]
+            != 0U) {
             return app_replay_expect_true(false, "negative vertical detent only");
         }
 
         app_replay_mouse_touch(frame + prefix, 500, 500, 4U, 0x30U);
         if (!apple_mouse_process_report(&state, products[i], frame, frame_len, out, &len)
-            || out[6] != 0U || out[7] != 0U) {
+            || out[6]
+            != 0U
+            || out[7]
+            != 0U) {
             return app_replay_expect_true(false, "changing finger does not scroll");
         }
         if (!apple_mouse_process_report(&state, products[i], frame, prefix, out, &len)
-            || out[6] != 0U || out[7] != 0U || state.touch_valid) {
+            || out[6]
+            != 0U
+            || out[7]
+            != 0U
+            || state.touch_valid) {
             return app_replay_expect_true(false, "liftoff resets scroll state");
         }
     }
@@ -3334,7 +3400,10 @@ typedef struct {
     int8_t pan;
 } mouse_axis_sample_t;
 
-static bool replay_mouse_axis_path(const mouse_axis_sample_t * path, size_t count) {
+static bool replay_mouse_axis_path(
+    const mouse_axis_sample_t * path,
+    size_t count
+) {
     const uint16_t products[] = {0x030DU, 0x0269U, 0x0323U};
     for (size_t i = 0U; i < sizeof(products) / sizeof(products[0]); ++i) {
         apple_mouse_state_t state = {0};
@@ -3348,15 +3417,31 @@ static bool replay_mouse_axis_path(const mouse_axis_sample_t * path, size_t coun
             const mouse_axis_sample_t * s = &path[j];
             uint8_t out[APPLE_MOUSE_REPORT_LEN] = {0};
             uint16_t len = 0U;
-            const uint8_t expected[] = {
-                APPLE_MOUSE_REPORT_ID, 0U, 7U, 0U, 3U, 0U, (uint8_t)s->wheel, (uint8_t)s->pan
-            };
+            const uint8_t expected[] =
+                {APPLE_MOUSE_REPORT_ID, 0U, 7U, 0U, 3U, 0U, (uint8_t)s->wheel, (uint8_t)s->pan};
             app_replay_mouse_touch(frame + prefix, s->x, s->y, s->id, s->phase);
             if (!apple_mouse_process_report(
-                    &state, products[i], frame, (uint16_t)(prefix + 8U), out, &len
-                ) || len != sizeof(expected) || memcmp(out, expected, sizeof(expected)) != 0) {
-                (void)fprintf(stderr, "PID %04X, sample %zu: wheel=%d pan=%d, expected %d/%d\n",
-                    (unsigned)products[i], j, (int8_t)out[6], (int8_t)out[7], s->wheel, s->pan);
+                    &state,
+                    products[i],
+                    frame,
+                    (uint16_t)(prefix + 8U),
+                    out,
+                    &len
+                )
+                || len
+                != sizeof(expected)
+                || memcmp(out, expected, sizeof(expected))
+                != 0) {
+                (void)fprintf(
+                    stderr,
+                    "PID %04X, sample %zu: wheel=%d pan=%d, expected %d/%d\n",
+                    (unsigned)products[i],
+                    j,
+                    (int8_t)out[6],
+                    (int8_t)out[7],
+                    s->wheel,
+                    s->pan
+                );
                 return false;
             }
         }
@@ -3430,7 +3515,13 @@ static bool app_replay_test_mouse_suppression(void) {
     app_replay_mouse_touch(frame + 14, 500, 500, 1U, 0x40U);
     frame[1] = 1U;
     if (!apple_mouse_process_report(&state, 0x0323U, frame, 22U, out, &len)
-        || out[1] != 1U || out[6] != 0U || out[7] != 0U || state.touch_valid) {
+        || out[1]
+        != 1U
+        || out[6]
+        != 0U
+        || out[7]
+        != 0U
+        || state.touch_valid) {
         return app_replay_expect_true(false, "click drag should not scroll");
     }
     frame[1] = 0U;
@@ -3440,7 +3531,13 @@ static bool app_replay_test_mouse_suppression(void) {
     app_replay_mouse_touch(frame + 22, 500, 500, 2U, 0x30U);
     return app_replay_expect_true(
         apple_mouse_process_report(&state, 0x0323U, frame, 30U, out, &len)
-        && len == APPLE_MOUSE_REPORT_LEN && out[6] == 0U && out[7] == 0U && !state.touch_valid,
+            && len
+            == APPLE_MOUSE_REPORT_LEN
+            && out[6]
+            == 0U
+            && out[7]
+            == 0U
+            && !state.touch_valid,
         "multi-finger contacts should not cause unintended scroll"
     );
 }
@@ -3453,11 +3550,20 @@ static bool app_replay_test_mouse_invalid_frames(void) {
     const uint8_t unknown[] = {0x77U, 0U};
     return app_replay_expect_true(
         !apple_mouse_process_report(&state, 0x0323U, unknown, sizeof(unknown), out, &len)
-        && len == 0U
-        && apple_mouse_process_report(&state, 0x0323U, frame, 1U, out, &len) && len == 0U
-        && apple_mouse_process_report(&state, 0x0323U, frame, 13U, out, &len) && len == 0U
-        && apple_mouse_process_report(&state, 0x0323U, frame, 15U, out, &len) && len == 0U
-        && apple_mouse_process_report(&state, 0x0323U, frame, 142U, out, &len) && len == 0U,
+            && len
+            == 0U
+            && apple_mouse_process_report(&state, 0x0323U, frame, 1U, out, &len)
+            && len
+            == 0U
+            && apple_mouse_process_report(&state, 0x0323U, frame, 13U, out, &len)
+            && len
+            == 0U
+            && apple_mouse_process_report(&state, 0x0323U, frame, 15U, out, &len)
+            && len
+            == 0U
+            && apple_mouse_process_report(&state, 0x0323U, frame, 142U, out, &len)
+            && len
+            == 0U,
         "invalid vendor packets are consumed, unknown reports pass through"
     );
 }
@@ -3474,8 +3580,9 @@ static bool app_replay_test_mouse_merge_motion(void) {
     const uint8_t release[] = {APPLE_MOUSE_REPORT_ID, 0, 0, 0, 0, 0, 0, 0};
     return app_replay_expect_true(
         !apple_mouse_merge_reports(pending, release, sizeof(release))
-        && !apple_mouse_merge_reports(pending, drag, sizeof(drag) - 1U)
-        && memcmp(pending, total, sizeof(total)) == 0,
+            && !apple_mouse_merge_reports(pending, drag, sizeof(drag) - 1U)
+            && memcmp(pending, total, sizeof(total))
+            == 0,
         "slow host retains signed displacement and a separate button release"
     );
 }
@@ -3485,7 +3592,8 @@ static bool app_replay_test_mouse_merge_boundaries(void) {
     const uint8_t next[] = {APPLE_MOUSE_REPORT_ID, 0, 1, 0, 0xFF, 0xFF, 2, 0xFE};
     const uint8_t limit[] = {APPLE_MOUSE_REPORT_ID, 0, 0xFF, 0x7F, 0, 0x80, 127, 0x81};
     if (!apple_mouse_merge_reports(pending, next, sizeof(next))
-        || memcmp(pending, limit, sizeof(limit)) != 0) {
+        || memcmp(pending, limit, sizeof(limit))
+        != 0) {
         return app_replay_expect_true(false, "merge exactly to declared pointer and scroll limits");
     }
     const uint8_t separate[][APPLE_MOUSE_REPORT_LEN] = {
@@ -3500,8 +3608,12 @@ static bool app_replay_test_mouse_merge_boundaries(void) {
     };
     for (size_t i = 0; i < sizeof(separate) / sizeof(separate[0]); ++i) {
         if (apple_mouse_merge_reports(pending, separate[i], sizeof(pending))
-            || memcmp(pending, limit, sizeof(limit)) != 0) {
-            return app_replay_expect_true(false, "keep button, reversal, overflow and other reports separate");
+            || memcmp(pending, limit, sizeof(limit))
+            != 0) {
+            return app_replay_expect_true(
+                false,
+                "keep button, reversal, overflow and other reports separate"
+            );
         }
     }
     return true;
@@ -3510,17 +3622,62 @@ static bool app_replay_test_mouse_merge_boundaries(void) {
 static bool app_replay_test_mouse_descriptor(void) {
     /* A native report already declares buttons and relative X/Y, but no scroll. */
     const uint8_t base[] = {
-        0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x02,
-        0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03,
-        0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x03, 0x81, 0x02,
-        0x75, 0x05, 0x95, 0x01, 0x81, 0x03, 0x05, 0x01, 0x09, 0x30,
-        0x09, 0x31, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x02,
-        0x81, 0x06, 0xC0, 0xC0
+        0x05,
+        0x01,
+        0x09,
+        0x02,
+        0xA1,
+        0x01,
+        0x85,
+        0x02,
+        0x09,
+        0x01,
+        0xA1,
+        0x00,
+        0x05,
+        0x09,
+        0x19,
+        0x01,
+        0x29,
+        0x03,
+        0x15,
+        0x00,
+        0x25,
+        0x01,
+        0x75,
+        0x01,
+        0x95,
+        0x03,
+        0x81,
+        0x02,
+        0x75,
+        0x05,
+        0x95,
+        0x01,
+        0x81,
+        0x03,
+        0x05,
+        0x01,
+        0x09,
+        0x30,
+        0x09,
+        0x31,
+        0x15,
+        0x81,
+        0x25,
+        0x7F,
+        0x75,
+        0x08,
+        0x95,
+        0x02,
+        0x81,
+        0x06,
+        0xC0,
+        0xC0
     };
     uint8_t augmented[160] = {0};
-    uint16_t len = apple_mouse_augment_descriptor(
-        0x0323U, base, sizeof(base), augmented, sizeof(augmented)
-    );
+    uint16_t len =
+        apple_mouse_augment_descriptor(0x0323U, base, sizeof(base), augmented, sizeof(augmented));
     if (len <= sizeof(base) || len > sizeof(augmented)) {
         return app_replay_expect_true(false, "mouse descriptor fits the output buffer");
     }
@@ -3533,17 +3690,41 @@ static bool app_replay_test_mouse_descriptor(void) {
     for (size_t i = 0U; i + 1U < prefix; ++i) {
         id |= augmented[i] == 0x85U && augmented[i + 1U] == APPLE_MOUSE_REPORT_ID;
         wheel |= augmented[i] == 0x09U && augmented[i + 1U] == 0x38U;
-        pan |= i + 2U < prefix && augmented[i] == 0x0AU
-            && augmented[i + 1U] == 0x38U && augmented[i + 2U] == 0x02U;
+        pan |= i
+            + 2U
+            < prefix
+            && augmented[i]
+            == 0x0AU
+            && augmented[i + 1U]
+            == 0x38U
+            && augmented[i + 2U]
+            == 0x02U;
     }
     return app_replay_expect_true(
-        decision.native_supported && decision.report_id_count == 2U
-        && decision.usage_role == HID_REPORT_POLICY_ROLE_MOUSE
-        && augmented[0] == 0xA4U && augmented[prefix - 1U] == 0xB4U
-        && memcmp(base, augmented + prefix, sizeof(base)) == 0
-        && id && wheel && pan
-        && apple_mouse_augment_descriptor(0x0323U, base, sizeof(base), augmented, 8U) == 0U
-        && apple_mouse_augment_descriptor(0x0324U, base, sizeof(base), augmented, sizeof(augmented)) == 0U,
+        decision.native_supported
+            && decision.report_id_count
+            == 2U
+            && decision.usage_role
+            == HID_REPORT_POLICY_ROLE_MOUSE
+            && augmented[0]
+            == 0xA4U
+            && augmented[prefix - 1U]
+            == 0xB4U
+            && memcmp(base, augmented + prefix, sizeof(base))
+            == 0
+            && id
+            && wheel
+            && pan
+            && apple_mouse_augment_descriptor(0x0323U, base, sizeof(base), augmented, 8U)
+            == 0U
+            && apple_mouse_augment_descriptor(
+                0x0324U,
+                base,
+                sizeof(base),
+                augmented,
+                sizeof(augmented)
+            )
+            == 0U,
         "complete relay mouse report precedes the unchanged native pointer report"
     );
 }

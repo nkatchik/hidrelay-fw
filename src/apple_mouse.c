@@ -31,12 +31,19 @@ static bool mouse_second_generation(uint16_t product_id) {
     return product_id == MOUSE_2 || product_id == MOUSE_2_USBC;
 }
 
-bool apple_mouse_is_supported(uint16_t vendor_id, uint16_t product_id) {
-    return vendor_id == APPLE_VENDOR
+bool apple_mouse_is_supported(
+    uint16_t vendor_id,
+    uint16_t product_id
+) {
+    return vendor_id
+        == APPLE_VENDOR
         && (product_id == MOUSE_1 || mouse_second_generation(product_id));
 }
 
-bool apple_mouse_is_vendor_report(uint16_t product_id, uint8_t report_id) {
+bool apple_mouse_is_vendor_report(
+    uint16_t product_id,
+    uint8_t report_id
+) {
     return (product_id == MOUSE_1 && report_id == MOUSE_1_INPUT)
         || (mouse_second_generation(product_id) && report_id == MOUSE_2_INPUT);
 }
@@ -72,29 +79,81 @@ bool apple_mouse_mt_enable_report(
  * and scope its globals so the original descriptor still starts clean.
  */
 static const uint8_t mouse_descriptor[] = {
-    0xA4,        /* Push */
-    0x05, 0x01,  /* Generic Desktop */
-    0x09, 0x02,  /* Mouse */
-    0xA1, 0x01,  /* Application */
-    0x85, APPLE_MOUSE_REPORT_ID,
-    0x09, 0x01,  /* Pointer */
-    0xA1, 0x00,  /* Physical */
-    0x05, 0x09,  /* Buttons */
-    0x19, 0x01, 0x29, 0x03,
-    0x15, 0x00, 0x25, 0x01,
-    0x75, 0x01, 0x95, 0x03, 0x81, 0x02,
-    0x75, 0x05, 0x95, 0x01, 0x81, 0x03,
-    0x05, 0x01,
-    0x09, 0x30, 0x09, 0x31, /* X, Y */
-    0x16, 0x00, 0x80, 0x26, 0xFF, 0x7F,
-    0x75, 0x10, 0x95, 0x02, 0x81, 0x06,
-    0x09, 0x38, /* Wheel */
-    0x15, 0x81, 0x25, 0x7F,
-    0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
-    0x05, 0x0C, 0x0A, 0x38, 0x02, /* AC Pan */
-    0x81, 0x06,
-    0xC0, 0xC0,
-    0xB4         /* Pop */
+    0xA4, /* Push */
+    0x05,
+    0x01, /* Generic Desktop */
+    0x09,
+    0x02, /* Mouse */
+    0xA1,
+    0x01, /* Application */
+    0x85,
+    APPLE_MOUSE_REPORT_ID,
+    0x09,
+    0x01, /* Pointer */
+    0xA1,
+    0x00, /* Physical */
+    0x05,
+    0x09, /* Buttons */
+    0x19,
+    0x01,
+    0x29,
+    0x03,
+    0x15,
+    0x00,
+    0x25,
+    0x01,
+    0x75,
+    0x01,
+    0x95,
+    0x03,
+    0x81,
+    0x02,
+    0x75,
+    0x05,
+    0x95,
+    0x01,
+    0x81,
+    0x03,
+    0x05,
+    0x01,
+    0x09,
+    0x30,
+    0x09,
+    0x31, /* X, Y */
+    0x16,
+    0x00,
+    0x80,
+    0x26,
+    0xFF,
+    0x7F,
+    0x75,
+    0x10,
+    0x95,
+    0x02,
+    0x81,
+    0x06,
+    0x09,
+    0x38, /* Wheel */
+    0x15,
+    0x81,
+    0x25,
+    0x7F,
+    0x75,
+    0x08,
+    0x95,
+    0x01,
+    0x81,
+    0x06,
+    0x05,
+    0x0C,
+    0x0A,
+    0x38,
+    0x02, /* AC Pan */
+    0x81,
+    0x06,
+    0xC0,
+    0xC0,
+    0xB4 /* Pop */
 };
 
 uint16_t apple_mouse_augment_descriptor(
@@ -105,8 +164,15 @@ uint16_t apple_mouse_augment_descriptor(
     uint16_t out_cap
 ) {
     const size_t total = (size_t)base_len + sizeof(mouse_descriptor);
-    if (!apple_mouse_is_supported(APPLE_VENDOR, product_id) || base_descriptor == NULL
-        || base_len == 0U || out_buf == NULL || total > out_cap) {
+    if (!apple_mouse_is_supported(APPLE_VENDOR, product_id)
+        || base_descriptor
+        == NULL
+        || base_len
+        == 0U
+        || out_buf
+        == NULL
+        || total
+        > out_cap) {
         return 0U;
     }
     (void)memmove(out_buf + sizeof(mouse_descriptor), base_descriptor, base_len);
@@ -115,13 +181,19 @@ uint16_t apple_mouse_augment_descriptor(
 }
 
 /* Decode an N-bit two's-complement field using unsigned input. */
-static int16_t signed_field(uint16_t bits, unsigned width) {
+static int16_t signed_field(
+    uint16_t bits,
+    unsigned width
+) {
     const int32_t range = (int32_t)1 << width;
     const int32_t value = (int32_t)bits & (range - 1);
     return (int16_t)(value >= range / 2 ? value - range : value);
 }
 
-static void write_le16(uint8_t * out, int16_t value) {
+static void write_le16(
+    uint8_t * out,
+    int16_t value
+) {
     const uint16_t bits = (uint16_t)value;
     out[0] = (uint8_t)bits;
     out[1] = (uint8_t)(bits >> 8U);
@@ -131,10 +203,23 @@ static int16_t read_le16(const uint8_t * in) {
     return signed_field((uint16_t)(in[0] | ((uint16_t)in[1] << 8U)), 16U);
 }
 
-bool apple_mouse_merge_reports(uint8_t * queued, const uint8_t * next, uint16_t len) {
-    if (queued == NULL || next == NULL || len != APPLE_MOUSE_REPORT_LEN
-        || queued[0] != APPLE_MOUSE_REPORT_ID || next[0] != APPLE_MOUSE_REPORT_ID
-        || queued[1] != next[1]) {
+bool apple_mouse_merge_reports(
+    uint8_t * queued,
+    const uint8_t * next,
+    uint16_t len
+) {
+    if (queued
+        == NULL
+        || next
+        == NULL
+        || len
+        != APPLE_MOUSE_REPORT_LEN
+        || queued[0]
+        != APPLE_MOUSE_REPORT_ID
+        || next[0]
+        != APPLE_MOUSE_REPORT_ID
+        || queued[1]
+        != next[1]) {
         return false;
     }
 
@@ -227,7 +312,14 @@ bool apple_mouse_process_report(
         return false;
     }
     *out_len = 0U;
-    if (state == NULL || report == NULL || report_len == 0U || out == NULL
+    if (state
+        == NULL
+        || report
+        == NULL
+        || report_len
+        == 0U
+        || out
+        == NULL
         || !apple_mouse_is_vendor_report(product_id, report[0])) {
         return false;
     }
@@ -260,8 +352,12 @@ bool apple_mouse_process_report(
     }
 
     const uint16_t touch_bytes = (uint16_t)(report_len - prefix);
-    if (touch_bytes % MOUSE_TOUCH_BYTES != 0U
-        || touch_bytes / MOUSE_TOUCH_BYTES > MOUSE_MAX_TOUCHES) {
+    if (touch_bytes
+        % MOUSE_TOUCH_BYTES
+        != 0U
+        || touch_bytes
+        / MOUSE_TOUCH_BYTES
+        > MOUSE_MAX_TOUCHES) {
         reset_touch(state);
         return true;
     }
@@ -294,8 +390,14 @@ bool apple_mouse_process_report(
         if (state->touch_valid && id == state->touch_id && phase == MOUSE_TOUCH_DRAG) {
             const int32_t delta_x = (int32_t)x - state->touch_x;
             const int32_t delta_y = (int32_t)y - state->touch_y;
-            if (delta_x >= -MOUSE_MAX_TOUCH_DELTA && delta_x <= MOUSE_MAX_TOUCH_DELTA
-                && delta_y >= -MOUSE_MAX_TOUCH_DELTA && delta_y <= MOUSE_MAX_TOUCH_DELTA) {
+            if (delta_x
+                >= -MOUSE_MAX_TOUCH_DELTA
+                && delta_x
+                <= MOUSE_MAX_TOUCH_DELTA
+                && delta_y
+                >= -MOUSE_MAX_TOUCH_DELTA
+                && delta_y
+                <= MOUSE_MAX_TOUCH_DELTA) {
                 scroll_locked(state, delta_x, delta_y, &wheel, &pan);
             } else {
                 reset_touch(state);

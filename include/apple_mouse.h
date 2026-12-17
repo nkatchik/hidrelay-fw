@@ -18,9 +18,19 @@ typedef struct {
     int32_t scroll_y;
 } apple_mouse_state_t;
 
-bool apple_mouse_is_supported(uint16_t vendor_id, uint16_t product_id);
-bool apple_mouse_is_vendor_report(uint16_t product_id, uint8_t report_id);
-bool apple_mouse_merge_reports(uint8_t * queued, const uint8_t * next, uint16_t len);
+bool apple_mouse_is_supported(
+    uint16_t vendor_id,
+    uint16_t product_id
+);
+bool apple_mouse_is_vendor_report(
+    uint16_t product_id,
+    uint8_t report_id
+);
+bool apple_mouse_merge_reports(
+    uint8_t * queued,
+    const uint8_t * next,
+    uint16_t len
+);
 bool apple_mouse_mt_enable_report(
     uint16_t product_id,
     uint8_t * out_report_id,

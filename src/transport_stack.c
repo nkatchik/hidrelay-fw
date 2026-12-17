@@ -27,8 +27,8 @@
 #endif
 
 #include "apple_keyboard.h"
-#include "apple_trackpad.h"
 #include "apple_mouse.h"
+#include "apple_trackpad.h"
 #include "hid_transport_runtime.h"
 #include "platform_api.h"
 #include "usb_runtime.h"
@@ -720,7 +720,8 @@ static void transport_stack_try_send_mt_enable(
                 &report_id,
                 session->mt_enable_payload,
                 &session->mt_enable_payload_len
-            ) && !apple_mouse_mt_enable_report(
+            )
+            && !apple_mouse_mt_enable_report(
                 session->usb_product_id,
                 &report_id,
                 session->mt_enable_payload,
@@ -1697,7 +1698,9 @@ static void transport_stack_emit_classic_report_event(uint8_t * packet) {
         uint8_t mouse_out[APPLE_MOUSE_REPORT_LEN];
         uint16_t mouse_out_len = 0U;
 
-        if (session != NULL && apple_mouse_process_report(
+        if (session
+            != NULL
+            && apple_mouse_process_report(
                 &session->mouse_state,
                 usb_product_id,
                 report,
@@ -3924,20 +3927,32 @@ static bool transport_stack_send_usb_report_locked(
     usb_runtime_merge_fn merge = NULL;
 #ifdef APP_HAS_BTSTACK
     /* Report IDs are local to each device. Only opt in a recognized mouse. */
-    if (remapped_report_len == APPLE_MOUSE_REPORT_LEN
-        && remapped_report[0] == APPLE_MOUSE_REPORT_ID) {
+    if (remapped_report_len
+        == APPLE_MOUSE_REPORT_LEN
+        && remapped_report[0]
+        == APPLE_MOUSE_REPORT_ID) {
         hid_transport_usb_interface_plan_t plan = {0};
         uint16_t vid = 0U;
         uint16_t pid = 0U;
-        if (hid_transport_runtime_usb_interface_plan_get(&g_transport_runtime, interface_number, &plan)
-            && plan.bt_link_type == HID_TRANSPORT_BT_LINK_TYPE_CLASSIC
+        if (hid_transport_runtime_usb_interface_plan_get(
+                &g_transport_runtime,
+                interface_number,
+                &plan
+            )
+            && plan.bt_link_type
+            == HID_TRANSPORT_BT_LINK_TYPE_CLASSIC
             && transport_stack_classic_session_usb_id(plan.hid_cid, &vid, &pid)
             && apple_mouse_is_supported(vid, pid)) {
             merge = apple_mouse_merge_reports;
         }
     }
 #endif
-    return usb_runtime_send_in_report(interface_number, remapped_report, remapped_report_len, merge);
+    return usb_runtime_send_in_report(
+        interface_number,
+        remapped_report,
+        remapped_report_len,
+        merge
+    );
 }
 
 static bool transport_stack_send_bt_report_locked(
