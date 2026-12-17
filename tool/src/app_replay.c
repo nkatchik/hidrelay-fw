@@ -3323,6 +3323,49 @@ static bool app_replay_test_mouse1_pointer(void) {
     );
 }
 
+static bool app_replay_test_mouse1_basic_pointer(void) {
+    apple_mouse_state_t state = {0};
+    uint8_t out[APPLE_MOUSE_REPORT_LEN] = {0};
+    uint16_t len = 0U;
+    /* The first generation switches between native and touch input on one link. */
+    uint8_t touch[14] = {0x29U};
+    const uint8_t basic[] = {0x10U, 0xFEU, 0x9CU, 0xFFU, 0x2CU, 0x01U};
+    const uint8_t expected[] = {APPLE_MOUSE_REPORT_ID, 2U, 0x9CU, 0xFFU, 0x2CU, 1U, 0U, 0U};
+    const uint8_t release[] = {0x10U, 0U, 0U, 0U, 0U, 0U};
+    const uint8_t idle[APPLE_MOUSE_REPORT_LEN] = {APPLE_MOUSE_REPORT_ID};
+
+    app_replay_mouse_touch(touch + 6, 0, 0, 1U, 0x30U);
+    (void)apple_mouse_process_report(&state, 0x030DU, touch, sizeof(touch), out, &len);
+    app_replay_mouse_touch(touch + 6, 0, 180, 1U, 0x40U);
+    (void)apple_mouse_process_report(&state, 0x030DU, touch, sizeof(touch), out, &len);
+    if (!app_replay_expect_true(
+            (out[6] == 1U)
+                && state.touch_valid
+                && apple_mouse_process_report(&state, 0x030DU, basic, sizeof(basic), out, &len)
+                && (len == sizeof(expected))
+                && (memcmp(out, expected, len) == 0)
+                && !state.touch_valid
+                && (state.scroll_y == 0),
+            "basic movement uses the relay pointer and ends the previous scroll"
+        )) {
+        return false;
+    }
+
+    touch[3] = 1U;
+    return app_replay_expect_true(
+        apple_mouse_process_report(&state, 0x030DU, touch, sizeof(touch), out, &len)
+            && (out[0] == APPLE_MOUSE_REPORT_ID)
+            && (out[1] == 1U)
+            && apple_mouse_process_report(&state, 0x030DU, release, sizeof(release), out, &len)
+            && (len == sizeof(idle))
+            && (memcmp(out, idle, len) == 0)
+            && apple_mouse_process_report(&state, 0x030DU, basic, 5U, out, &len)
+            && (len == 0U)
+            && !apple_mouse_process_report(&state, 0x0269U, basic, sizeof(basic), out, &len),
+        "basic release clears a touch click, with strict length and product checks"
+    );
+}
+
 static bool app_replay_test_mouse_scroll(void) {
     const uint16_t products[] = {0x030DU, 0x0269U, 0x0323U};
     for (size_t i = 0U; i < sizeof(products) / sizeof(products[0]); ++i) {
@@ -3805,6 +3848,7 @@ int main(void) {
         {.name = "mouse_recognition", .fn = app_replay_test_mouse_recognition},
         {.name = "mouse2_pointer_and_clicks", .fn = app_replay_test_mouse2_pointer_and_clicks},
         {.name = "mouse1_pointer", .fn = app_replay_test_mouse1_pointer},
+        {.name = "mouse1_basic_pointer", .fn = app_replay_test_mouse1_basic_pointer},
         {.name = "mouse_scroll", .fn = app_replay_test_mouse_scroll},
         {.name = "mouse_vertical_lock", .fn = app_replay_test_mouse_vertical_lock},
         {.name = "mouse_horizontal_lock", .fn = app_replay_test_mouse_horizontal_lock},

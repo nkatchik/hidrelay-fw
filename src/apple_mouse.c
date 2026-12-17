@@ -13,6 +13,7 @@ enum {
     MOUSE_1 = 0x030DU,
     MOUSE_2 = 0x0269U,
     MOUSE_2_USBC = 0x0323U,
+    MOUSE_1_BASIC_INPUT = 0x10U,
     MOUSE_1_INPUT = 0x29U,
     MOUSE_2_INPUT = 0x12U,
     MOUSE_TOUCH_BYTES = 8U,
@@ -75,7 +76,7 @@ bool apple_mouse_mt_enable_report(
 
 /*
  * Some hosts bind each button and axis to its first declaration. Put the
- * report we actually send in multitouch mode before the native pointer,
+ * report we send for both basic and multitouch input before the native pointer,
  * and scope its globals so the original descriptor still starts clean.
  */
 static const uint8_t mouse_descriptor[] = {
@@ -312,15 +313,7 @@ bool apple_mouse_process_report(
         return false;
     }
     *out_len = 0U;
-    if (state
-        == NULL
-        || report
-        == NULL
-        || report_len
-        == 0U
-        || out
-        == NULL
-        || !apple_mouse_is_vendor_report(product_id, report[0])) {
+    if ((state == NULL) || (report == NULL) || (report_len == 0U) || (out == NULL)) {
         return false;
     }
 
@@ -329,7 +322,21 @@ bool apple_mouse_process_report(
     int16_t dy = 0;
     uint8_t buttons = 0U;
 
-    if (product_id == MOUSE_1) {
+    if ((product_id == MOUSE_1) && (report[0] == MOUSE_1_BASIC_INPUT)) {
+        /* The original mouse still sends 0x10 without finger contact in
+         * multitouch mode. Treat it as a zero-touch frame so a release
+         * and a press always reach the same USB button fields. */
+        if (report_len != 6U) {
+            reset_touch(state);
+            return true;
+        }
+        prefix = 6U;
+        buttons = report[1] & 3U;
+        dx = read_le16(report + 2);
+        dy = read_le16(report + 4);
+    } else if (!apple_mouse_is_vendor_report(product_id, report[0])) {
+        return false;
+    } else if (product_id == MOUSE_1) {
         if (report_len < 6U) {
             reset_touch(state);
             return true;

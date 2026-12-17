@@ -47,9 +47,9 @@ uint16_t apple_mouse_augment_descriptor(
 );
 
 /*
- * Process Apple's input report (without Bluetooth transaction header).
- * True means consumed and out_len is either zero (invalid vendor frame)
- * or APPLE_MOUSE_REPORT_LEN. False allows an original report through.
+ * Translate basic and multitouch pointer input (without the Bluetooth header).
+ * True means consumed and out_len is either zero (malformed pointer frame)
+ * or APPLE_MOUSE_REPORT_LEN. False passes unrelated reports through.
  * State belongs to one Classic HID connection and starts zeroed.
  */
 bool apple_mouse_process_report(
