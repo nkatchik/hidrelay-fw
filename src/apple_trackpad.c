@@ -22,6 +22,7 @@ enum {
  * whose byte 1 bit 0 is the physical button, then 9 bytes per touch.
  */
 enum {
+    APPLE_TRACKPAD_BASIC_REPORT_ID = 0x02U,
     APPLE_TRACKPAD_MT1_REPORT_ID = 0x28U,
     APPLE_TRACKPAD_MT2_REPORT_ID = 0x31U,
     APPLE_TRACKPAD_DOUBLE_REPORT_ID = 0xF7U, /* wraps two concatenated frames */
@@ -219,11 +220,12 @@ bool apple_trackpad_mt_enable_report(
 }
 
 /*
- * Mouse collection appended to the trackpad's report descriptor. Everything
- * the gesture engine emits in its mouse report must be declared here: three
- * buttons, 16-bit relative X/Y, vertical wheel, and horizontal AC Pan.
+ * Some hosts keep only the first mapping of each button and axis. Both
+ * basic and multitouch input use this collection, so put it first and
+ * restore the original HID globals before the native descriptor.
  */
 static const uint8_t k_apple_trackpad_mouse_descriptor[] = {
+    0xA4, /* Push */
     0x05,
     0x01, /* Usage Page (Generic Desktop)        */
     0x09,
@@ -264,24 +266,8 @@ static const uint8_t k_apple_trackpad_mouse_descriptor[] = {
     0x30, /*     Usage (X)                       */
     0x09,
     0x31, /*     Usage (Y)                       */
-    /*
-     * Physical Min/Max, Unit and Unit Exponent are HID GLOBAL items: they
-     * persist across the whole descriptor, and this collection is appended
-     * after the trackpad's native one, which declares its +/-127 X/Y as
-     * +/-317 thousandths of an inch (~400 dpi). Inherited by our 16-bit
-     * range they declare a ~103000 dpi device, which the macOS pointer
-     * pipeline turns into wild constant-step cursor jumps. Reset all four
-     * to zero so the logical counts pass through 1:1 at the host's default
-     * pointer resolution.
-     */
-    0x35,
-    0x00, /*     Physical Minimum (0 = logical)  */
-    0x45,
-    0x00, /*     Physical Maximum (0 = logical)  */
-    0x65,
-    0x00, /*     Unit (None)                     */
-    0x55,
-    0x00, /*     Unit Exponent (0)               */
+    /* Use the default physical range and units for X/Y. The native
+     * pointer's inch scale would give the 16-bit axes excessive gain. */
     0x16,
     0x01,
     0x80, /*     Logical Minimum (-32767)        */
@@ -340,7 +326,8 @@ static const uint8_t k_apple_trackpad_mouse_descriptor[] = {
     0x81,
     0x06, /*     Input (Data,Var,Rel)            */
     0xC0, /*   End Collection                    */
-    0xC0 /* End Collection                      */
+    0xC0, /* End Collection                      */
+    0xB4 /* Pop */
 };
 
 /*
@@ -400,7 +387,7 @@ uint16_t apple_trackpad_augment_descriptor(
 ) {
     const uint16_t mouse_len = (uint16_t)sizeof(k_apple_trackpad_mouse_descriptor);
     const uint16_t chord_len = (uint16_t)sizeof(k_apple_trackpad_chord_descriptor);
-    uint16_t total = 0U;
+    const size_t total = (size_t)base_len + mouse_len + chord_len;
 
     if ((base_descriptor == NULL) || (out_buf == NULL)) {
         return 0U;
@@ -409,17 +396,14 @@ uint16_t apple_trackpad_augment_descriptor(
         return 0U;
     }
 
-    total = (uint16_t)(base_len + mouse_len + chord_len);
     if (total > out_cap) {
         return 0U;
     }
 
-    if (base_len > 0U) {
-        (void)memcpy(out_buf, base_descriptor, base_len);
-    }
-    (void)memcpy(&out_buf[base_len], k_apple_trackpad_mouse_descriptor, mouse_len);
+    (void)memmove(&out_buf[mouse_len], base_descriptor, base_len);
+    (void)memcpy(out_buf, k_apple_trackpad_mouse_descriptor, mouse_len);
     (void)memcpy(&out_buf[base_len + mouse_len], k_apple_trackpad_chord_descriptor, chord_len);
-    return total;
+    return (uint16_t)total;
 }
 
 void apple_trackpad_state_init(
@@ -1027,8 +1011,34 @@ bool apple_trackpad_process_report(
     int32_t pan = 0;
     uint8_t i = 0U;
 
-    if ((state == NULL) || !state->initialized || (report == NULL) || (out == NULL)) {
+    if ((state == NULL)
+        || !state->initialized
+        || (state->family == APPLE_TRACKPAD_FAMILY_NONE)
+        || (report == NULL)
+        || (report_len == 0U)
+        || (out == NULL)) {
         return false;
+    }
+    if (report[0] == APPLE_TRACKPAD_BASIC_REPORT_ID) {
+        /* Before multitouch is enabled (or if it fails), 0x02 carries
+         * buttons and signed 8-bit relative coordinates. A mode change
+         * ends any gesture, but a held button must still be released. */
+        if (report_len != 4U) {
+            return true;
+        }
+        if (state->touch_active
+            || state->momentum_active
+            || (state->pending_release_buttons != 0U)) {
+            const uint8_t last_buttons = state->buttons;
+            const bool tap_to_click = state->tap_to_click;
+            apple_trackpad_state_init(state, state->product_id);
+            state->buttons = last_buttons;
+            state->tap_to_click = tap_to_click;
+        }
+        buttons = report[1] & (APPLE_TRACKPAD_BUTTON_LEFT | APPLE_TRACKPAD_BUTTON_RIGHT);
+        state->click_buttons = buttons;
+        apple_trackpad_emit_mouse(state, out, buttons, (int8_t)report[2], (int8_t)report[3], 0, 0);
+        return true;
     }
     if (!apple_trackpad_parse_frame(
             state,

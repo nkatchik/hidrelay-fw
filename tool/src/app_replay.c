@@ -2812,30 +2812,90 @@ static bool app_replay_test_trackpad_scroll_axis_lock(void) {
     return app_replay_expect_true(saw_both_axes, "diagonal scroll should keep both axes");
 }
 
-static bool app_replay_test_trackpad_click_and_passthrough(void) {
+static bool app_replay_test_trackpad_basic_pointer(void) {
+    const uint16_t products[] = {0x030EU, 0x0265U, 0x0324U};
+    const uint8_t basic[] = {0x02U, 0xFDU, 0x81U, 0x7FU};
+    const uint8_t expected[] =
+        {APPLE_TRACKPAD_MOUSE_REPORT_ID, 1U, 0x81U, 0xFFU, 0x7FU, 0U, 0U, 0U};
+    const uint8_t release[4] = {0x02U};
+    const uint8_t unrelated[] = {0x13U, 0x01U};
+
+    for (size_t i = 0U; i < sizeof(products) / sizeof(products[0]); ++i) {
+        apple_trackpad_state_t state = {0};
+        apple_trackpad_out_t out = {0};
+        uint8_t touch[13] = {i == 0U ? 0x28U : 0x31U};
+        if (i == 0U) {
+            touch[12] = 0x40U;
+        } else {
+            touch[7] = 0x80U;
+        }
+
+        apple_trackpad_state_init(&state, products[i]);
+        state.tap_to_click = true;
+        if (!app_replay_expect_true(
+                apple_trackpad_process_report(&state, basic, sizeof(basic), 0U, &out)
+                    && (out.count == 1U)
+                    && (out.len[0] == sizeof(expected))
+                    && (memcmp(out.bytes[0], expected, sizeof(expected)) == 0),
+                "basic trackpad input uses the relay pointer with signed deltas"
+            )) {
+            return false;
+        }
+
+        /* The mode switch may happen while a button is down. */
+        out.count = 0U;
+        if (!app_replay_expect_true(
+                apple_trackpad_process_report(&state, touch, sizeof(touch), 10U, &out)
+                    && state.touch_active
+                    && (out.count == 1U)
+                    && (out.bytes[0][0] == APPLE_TRACKPAD_MOUSE_REPORT_ID)
+                    && (out.bytes[0][1] == 0U),
+                "touch input releases a basic press on the same report ID"
+            )) {
+            return false;
+        }
+        touch[1] = 1U;
+        out.count = 0U;
+        (void)apple_trackpad_process_report(&state, touch, sizeof(touch), 20U, &out);
+        out.count = 0U;
+        if (!app_replay_expect_true(
+                apple_trackpad_process_report(&state, release, sizeof(release), 30U, &out)
+                    && !state.touch_active
+                    && state.tap_to_click
+                    && (out.count == 1U)
+                    && (out.bytes[0][0] == APPLE_TRACKPAD_MOUSE_REPORT_ID)
+                    && (out.bytes[0][1] == 0U),
+                "basic input releases a touch press on the same report ID"
+            )) {
+            return false;
+        }
+        out.count = 0U;
+        if (!app_replay_expect_true(
+                apple_trackpad_process_report(&state, basic, 3U, 40U, &out)
+                    && (out.count == 0U)
+                    && !apple_trackpad_process_report(
+                        &state,
+                        unrelated,
+                        sizeof(unrelated),
+                        50U,
+                        &out
+                    ),
+                "drop truncated basic frames and pass unrelated reports through"
+            )) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool app_replay_test_trackpad_click(void) {
     apple_trackpad_state_t state = {0};
     apple_trackpad_out_t out = {0};
     uint8_t frame[64] = {0};
     uint16_t frame_len = 0U;
-    uint8_t plain_mouse_report[4] = {0x02U, 0x00U, 0x05U, 0x00U};
     app_replay_trackpad_touch_t touch = {.x = 0, .y = 0, .touch_id = 0U, .down = true};
 
     apple_trackpad_state_init(&state, 0x0265U);
-
-    /* Pre-enable plain-mouse reports are not consumed (forwarded raw). */
-    if (!app_replay_expect_true(
-            !apple_trackpad_process_report(
-                &state,
-                plain_mouse_report,
-                (uint16_t)sizeof(plain_mouse_report),
-                0U,
-                &out
-            ),
-            "non-multitouch report should not be consumed"
-        )) {
-        return false;
-    }
-
     frame_len = app_replay_trackpad_frame(frame, 0U, &touch, 1U);
     (void)apple_trackpad_process_report(&state, frame, frame_len, 0U, &out);
 
@@ -3158,52 +3218,6 @@ static bool app_replay_test_trackpad_three_finger_swipes(void) {
     return app_replay_expect_true(
         (out.bytes[0][1] == 0x01U) && (out.bytes[0][2] == 0x52U),
         "swipe up should press Ctrl+Up"
-    );
-}
-
-static bool app_replay_test_trackpad_descriptor_augment(void) {
-    const uint8_t base[5] = {0x05U, 0x01U, 0x09U, 0x02U, 0xC0U};
-    uint8_t out_buf[512] = {0};
-    uint16_t total = 0U;
-
-    total = apple_trackpad_augment_descriptor(
-        0x0265U,
-        base,
-        (uint16_t)sizeof(base),
-        out_buf,
-        (uint16_t)sizeof(out_buf)
-    );
-    if (!app_replay_expect_true(
-            total > (uint16_t)sizeof(base),
-            "augmented descriptor should grow beyond the base"
-        )) {
-        return false;
-    }
-    if (!app_replay_expect_true(
-            memcmp(out_buf, base, sizeof(base)) == 0,
-            "augmented descriptor should start with the base descriptor"
-        )) {
-        return false;
-    }
-    if (!app_replay_expect_true(
-            (out_buf[sizeof(base)] == 0x05U)
-                && (out_buf[sizeof(base) + 1U] == 0x01U)
-                && (out_buf[total - 1U] == 0xC0U),
-            "appended collection should be the relay mouse collection"
-        )) {
-        return false;
-    }
-
-    return app_replay_expect_u32_eq(
-        apple_trackpad_augment_descriptor(
-            0x0267U,
-            base,
-            (uint16_t)sizeof(base),
-            out_buf,
-            (uint16_t)sizeof(out_buf)
-        ),
-        0U,
-        "unsupported product should not augment"
     );
 }
 
@@ -3662,7 +3676,18 @@ static bool app_replay_test_mouse_merge_boundaries(void) {
     return true;
 }
 
-static bool app_replay_test_mouse_descriptor(void) {
+static bool app_replay_check_pointer_descriptor(
+    uint16_t (*augment)(
+        uint16_t,
+        const uint8_t *,
+        uint16_t,
+        uint8_t *,
+        uint16_t
+    ),
+    uint16_t product_id,
+    uint8_t pointer_id,
+    uint8_t chord_id
+) {
     /* A native report already declares buttons and relative X/Y, but no scroll. */
     const uint8_t base[] = {
         0x05,
@@ -3718,57 +3743,73 @@ static bool app_replay_test_mouse_descriptor(void) {
         0xC0,
         0xC0
     };
-    uint8_t augmented[160] = {0};
-    uint16_t len =
-        apple_mouse_augment_descriptor(0x0323U, base, sizeof(base), augmented, sizeof(augmented));
-    if (len <= sizeof(base) || len > sizeof(augmented)) {
-        return app_replay_expect_true(false, "mouse descriptor fits the output buffer");
+
+    uint8_t augmented[256] = {0};
+    const uint16_t len = augment(product_id, base, sizeof(base), augmented, sizeof(augmented));
+    if ((len <= sizeof(base)) || (len > sizeof(augmented))) {
+        return app_replay_expect_true(false, "pointer descriptor fits the output buffer");
     }
-    const size_t prefix = len - sizeof(base);
     hid_report_policy_decision_t decision = {0};
     hid_report_policy_decide(augmented, len, HID_TRANSPORT_PROTOCOL_REPORT, &decision);
+
+    /* Hosts that keep the first mapping of each axis and button need
+     * the complete relay pointer before the native mouse. */
     bool id = false;
     bool wheel = false;
     bool pan = false;
-    for (size_t i = 0U; i + 1U < prefix; ++i) {
-        id |= augmented[i] == 0x85U && augmented[i + 1U] == APPLE_MOUSE_REPORT_ID;
-        wheel |= augmented[i] == 0x09U && augmented[i + 1U] == 0x38U;
-        pan |= i
-            + 2U
-            < prefix
-            && augmented[i]
-            == 0x0AU
-            && augmented[i + 1U]
-            == 0x38U
-            && augmented[i + 2U]
-            == 0x02U;
+    size_t i = 0U;
+    for (; (i + 1U < len) && (augmented[i] != 0xB4U); ++i) {
+        id |= (augmented[i] == 0x85U) && (augmented[i + 1U] == pointer_id);
+        wheel |= (augmented[i] == 0x09U) && (augmented[i + 1U] == 0x38U);
+        pan |= (i + 2U < len)
+            && (augmented[i] == 0x0AU)
+            && (augmented[i + 1U] == 0x38U)
+            && (augmented[i + 2U] == 0x02U);
+    }
+    const size_t native_end = i + 1U + sizeof(base);
+    if (!app_replay_expect_true(
+            decision.native_supported
+                && (decision.usage_role == HID_REPORT_POLICY_ROLE_MOUSE)
+                && (decision.report_id_count == (chord_id ? 3U : 2U))
+                && (augmented[0] == 0xA4U)
+                && (augmented[i] == 0xB4U)
+                && id
+                && wheel
+                && pan
+                && (native_end <= len)
+                && (memcmp(base, augmented + i + 1U, sizeof(base)) == 0),
+            "scoped relay pointer precedes the unchanged native mouse"
+        )) {
+        return false;
+    }
+
+    bool chord = false;
+    for (i = native_end; i + 1U < len; ++i) {
+        chord |= (augmented[i] == 0x85U) && (augmented[i + 1U] == chord_id);
     }
     return app_replay_expect_true(
-        decision.native_supported
-            && decision.report_id_count
-            == 2U
-            && decision.usage_role
-            == HID_REPORT_POLICY_ROLE_MOUSE
-            && augmented[0]
-            == 0xA4U
-            && augmented[prefix - 1U]
-            == 0xB4U
-            && memcmp(base, augmented + prefix, sizeof(base))
-            == 0
-            && id
-            && wheel
-            && pan
-            && apple_mouse_augment_descriptor(0x0323U, base, sizeof(base), augmented, 8U)
-            == 0U
-            && apple_mouse_augment_descriptor(
-                0x0324U,
-                base,
-                sizeof(base),
-                augmented,
-                sizeof(augmented)
-            )
-            == 0U,
-        "complete relay mouse report precedes the unchanged native pointer report"
+        ((chord_id != 0U) ? chord : (native_end == len))
+            && (augment(product_id, base, sizeof(base), augmented, len - 1U) == 0U)
+            && (augment(0x0267U, base, sizeof(base), augmented, sizeof(augmented)) == 0U),
+        "only the trackpad adds gesture chords, and invalid augmentations fail"
+    );
+}
+
+static bool app_replay_test_mouse_descriptor(void) {
+    return app_replay_check_pointer_descriptor(
+        apple_mouse_augment_descriptor,
+        0x0323U,
+        APPLE_MOUSE_REPORT_ID,
+        0U
+    );
+}
+
+static bool app_replay_test_trackpad_descriptor_augment(void) {
+    return app_replay_check_pointer_descriptor(
+        apple_trackpad_augment_descriptor,
+        0x0265U,
+        APPLE_TRACKPAD_MOUSE_REPORT_ID,
+        APPLE_TRACKPAD_CHORD_REPORT_ID
     );
 }
 
@@ -3863,8 +3904,8 @@ int main(void) {
         {.name = "trackpad_two_finger_scroll", .fn = app_replay_test_trackpad_two_finger_scroll},
         {.name = "trackpad_scroll_momentum", .fn = app_replay_test_trackpad_scroll_momentum},
         {.name = "trackpad_scroll_axis_lock", .fn = app_replay_test_trackpad_scroll_axis_lock},
-        {.name = "trackpad_click_and_passthrough",
-            .fn = app_replay_test_trackpad_click_and_passthrough},
+        {.name = "trackpad_basic_pointer", .fn = app_replay_test_trackpad_basic_pointer},
+        {.name = "trackpad_click", .fn = app_replay_test_trackpad_click},
         {.name = "trackpad_descriptor_augment", .fn = app_replay_test_trackpad_descriptor_augment},
         {.name = "trackpad_tap_to_click", .fn = app_replay_test_trackpad_tap_to_click},
         {.name = "trackpad_multi_finger_taps", .fn = app_replay_test_trackpad_multi_finger_taps},

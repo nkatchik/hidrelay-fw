@@ -14,10 +14,9 @@
  * off Apple identity the relay does not present. So the relay plays the
  * driver itself: it sends the enable report over Bluetooth, consumes the
  * resulting vendor touch frames, runs a small gesture engine, and emits
- * standard HID reports declared by collections appended to the trackpad's
- * own descriptor (apple_trackpad_augment_descriptor). Non-Apple devices are
- * never touched, and if the enable write fails the trackpad keeps working
- * as the plain mouse its native descriptor declares.
+ * standard HID reports declared by apple_trackpad_augment_descriptor.
+ * Basic pointer input uses the same USB mouse report, including while the
+ * enable write is pending or if it fails.
  *
  * The vendor frame format follows the public reverse-engineered protocol
  * used by Linux hid-magicmouse: a per-model report ID, a 4-byte prefix
@@ -67,7 +66,7 @@ bool apple_trackpad_is_vendor_report(
 );
 
 /*
- * Build base_descriptor + the synthesized-report collections into out_buf.
+ * Build relay mouse + base_descriptor + gesture keyboard into out_buf.
  * Returns the total length, or 0 if product_id is unsupported or out_buf is
  * too small.
  */
@@ -153,10 +152,9 @@ void apple_trackpad_state_init(
 
 /*
  * Consume one incoming input report (Bluetooth transaction header already
- * stripped). Returns true when the report was a vendor multitouch frame and
- * was consumed; out then holds 0..N synthesized reports to forward in order.
- * Returns false for any other report (e.g. plain-mouse reports before the
- * multitouch enable lands) -- the caller forwards the original unchanged.
+ * stripped). Basic mouse and multitouch reports produce 0..N synthesized
+ * reports in order. On false the caller drops unparsed vendor frames and
+ * forwards unrelated reports unchanged.
  */
 bool apple_trackpad_process_report(
     apple_trackpad_state_t * state,

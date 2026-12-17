@@ -215,8 +215,7 @@ typedef struct {
      * after every connection -- the device falls back to plain-mouse mode on
      * link loss. Pending until the device acks the write; retried from
      * transport_stack_poll while the control channel is busy. If it never
-     * sticks, the device keeps working as the plain mouse its native
-     * descriptor declares.
+     * sticks, basic pointer reports still use the relay mouse collection.
      */
     bool mt_enable_pending;
     uint8_t mt_enable_attempts;
@@ -1722,9 +1721,8 @@ static void transport_stack_emit_classic_report_event(uint8_t * packet) {
      * emit the synthesized standard reports declared by the augmented
      * descriptor (pointer, buttons, scroll, gesture chords). Vendor frames
      * the engine cannot parse are dropped rather than forwarded: they are
-     * gesture input, not host-consumable reports. Anything else (the
-     * plain-mouse reports before the multitouch enable lands) falls through
-     * and is forwarded raw.
+     * gesture input, not host-consumable reports. Basic pointer input also
+     * uses the synthesized mouse collection. Unrelated reports pass through.
      */
     if (usb_id_valid && apple_trackpad_is_supported(usb_vendor_id, usb_product_id)) {
         apple_trackpad_out_t trackpad_out = {0};
