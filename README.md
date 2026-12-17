@@ -24,6 +24,10 @@ Public adoption helps the project.
 
 The board will reboot into the firmware. That's it!
 
+To test changes from a branch, [build the firmware from source](doc/build.md)
+and use the UF2 from `build/release/` in step 4. The download links above
+point to the latest upstream release.
+
 ## Usage
 
 The `BOOTSEL` button controls pairing and reset flows:
@@ -55,6 +59,23 @@ Use `Fn` + `Esc` to toggle the relay-side top-row mode.
 
 The navigation mappings emit the same standard HID keys on every USB host.
 Other held modifiers, such as Shift and Control, are preserved.
+
+### Apple Magic Mouse (experimental)
+
+Hold `BOOTSEL` for 3 seconds to enter Classic pairing mode. The relay sends
+standard USB mouse events for pointer movement, left and right clicks, and
+vertical and horizontal scrolling. No Apple driver is required on the host.
+
+Slide one finger up or down to scroll vertically, or sideways to pan.
+Once the relay detects a scroll direction, it locks the axis. You can
+reverse direction on that axis. Lift your finger and touch again to change
+axes. Scrolling pauses while a button is held or multiple fingers touch
+the mouse. The relay does not generate momentum scrolling or gesture
+shortcuts.
+
+The USB-C Magic Mouse was tested with a Pico 2 W through a USB KVM on Windows
+and Ubuntu. The original Magic Mouse and Magic Mouse 2 (Lightning) are
+covered by replay tests only.
 
 ### Apple Magic Trackpad
 

@@ -28,6 +28,7 @@
 
 #include "apple_keyboard.h"
 #include "apple_trackpad.h"
+#include "apple_mouse.h"
 #include "hid_transport_runtime.h"
 #include "platform_api.h"
 #include "usb_runtime.h"
@@ -209,12 +210,12 @@ typedef struct {
     uint16_t usb_vendor_id;
     uint16_t usb_product_id;
     /*
-     * Recognized Apple trackpads must be switched into their vendor
-     * multitouch mode with a SET_REPORT (apple_trackpad_mt_enable_report)
+     * Recognized Apple pointing devices must be switched into their vendor
+     * multitouch mode with a model-specific SET_REPORT
      * after every connection -- the device falls back to plain-mouse mode on
      * link loss. Pending until the device acks the write; retried from
      * transport_stack_poll while the control channel is busy. If it never
-     * sticks, the trackpad keeps working as the plain mouse its native
+     * sticks, the device keeps working as the plain mouse its native
      * descriptor declares.
      */
     bool mt_enable_pending;
@@ -228,6 +229,7 @@ typedef struct {
      */
     uint8_t mt_enable_payload[4];
     uint8_t mt_enable_payload_len;
+    apple_mouse_state_t mouse_state;
 } transport_stack_classic_session_t;
 
 static uint8_t g_btstack_classic_hid_descriptor_storage[1024] = {0};
@@ -577,6 +579,8 @@ static void transport_stack_remember_classic_session(
             if ((g_btstack_classic_session[index].hid_cid != hid_cid)
                 || (g_btstack_classic_session[index].con_handle != con_handle)) {
                 g_btstack_classic_session[index].usb_id_valid = false;
+                g_btstack_classic_session[index].mouse_state = (apple_mouse_state_t){0};
+                g_btstack_classic_session[index].mt_enable_pending = false;
             }
             g_btstack_classic_session[index].hid_cid = hid_cid;
             g_btstack_classic_session[index].con_handle = con_handle;
@@ -600,6 +604,8 @@ static void transport_stack_remember_classic_session(
     g_btstack_classic_session[0].hid_cid = hid_cid;
     g_btstack_classic_session[0].con_handle = con_handle;
     g_btstack_classic_session[0].usb_id_valid = false;
+    g_btstack_classic_session[0].mouse_state = (apple_mouse_state_t){0};
+    g_btstack_classic_session[0].mt_enable_pending = false;
 }
 
 static void transport_stack_forget_classic_session_by_hid_cid(uint16_t hid_cid) {
@@ -687,7 +693,7 @@ static bool transport_stack_classic_session_usb_id(
 }
 
 /*
- * Send the pending multitouch-enable SET_REPORT for a recognized trackpad.
+ * Send the pending multitouch-enable SET_REPORT for a recognized Apple pointing device.
  * Failures (control channel busy, device still settling) retry on the next
  * poll tick until the device acks (HID_SUBEVENT_SET_REPORT_RESPONSE) or the
  * attempt budget runs out. The hang markers are written only for the
@@ -709,12 +715,17 @@ static void transport_stack_try_send_mt_enable(
     }
 
     if (!session->usb_id_valid
-        || !apple_trackpad_mt_enable_report(
-            session->usb_product_id,
-            &report_id,
-            session->mt_enable_payload,
-            &session->mt_enable_payload_len
-        )
+        || (!apple_trackpad_mt_enable_report(
+                session->usb_product_id,
+                &report_id,
+                session->mt_enable_payload,
+                &session->mt_enable_payload_len
+            ) && !apple_mouse_mt_enable_report(
+                session->usb_product_id,
+                &report_id,
+                session->mt_enable_payload,
+                &session->mt_enable_payload_len
+            ))
         || (session->mt_enable_attempts >= TRANSPORT_STACK_MT_ENABLE_MAX_ATTEMPTS)) {
         session->mt_enable_pending = false;
         return;
@@ -1679,6 +1690,28 @@ static void transport_stack_emit_classic_report_event(uint8_t * packet) {
     const bool usb_id_valid =
         transport_stack_classic_session_usb_id(hid_cid, &usb_vendor_id, &usb_product_id);
 
+    /* Decode Magic Mouse vendor frames before the transport length limit. */
+    if (usb_id_valid && apple_mouse_is_supported(usb_vendor_id, usb_product_id)) {
+        transport_stack_classic_session_t * session =
+            transport_stack_classic_session_by_hid_cid(hid_cid);
+        uint8_t mouse_out[APPLE_MOUSE_REPORT_LEN];
+        uint16_t mouse_out_len = 0U;
+
+        if (session != NULL && apple_mouse_process_report(
+                &session->mouse_state,
+                usb_product_id,
+                report,
+                report_len,
+                mouse_out,
+                &mouse_out_len
+            )) {
+            if (mouse_out_len > 0U) {
+                transport_stack_push_classic_report(hid_cid, mouse_out, mouse_out_len);
+            }
+            return;
+        }
+    }
+
     /*
      * Recognized Apple trackpads: consume vendor multitouch frames -- at
      * their full Bluetooth length, BEFORE the USB-event truncation below,
@@ -2545,7 +2578,8 @@ static void transport_stack_device_id_sdp_handler(
                 session->usb_product_id = resolved_product;
                 session->usb_id_valid = true;
 
-                if (apple_trackpad_is_supported(usb_vendor_id, resolved_product)) {
+                if (apple_trackpad_is_supported(usb_vendor_id, resolved_product)
+                    || apple_mouse_is_supported(usb_vendor_id, resolved_product)) {
                     session->mt_enable_pending = true;
                     session->mt_enable_attempts = 0U;
                     session->mt_enable_next_attempt_ms = g_btstack_now_ms;
@@ -2572,7 +2606,8 @@ static void transport_stack_device_id_sdp_handler(
                         continue;
                     }
                     if (apple_keyboard_is_supported(usb_vendor_id, resolved_product)
-                        || apple_trackpad_is_supported(usb_vendor_id, resolved_product)) {
+                        || apple_trackpad_is_supported(usb_vendor_id, resolved_product)
+                        || apple_mouse_is_supported(usb_vendor_id, resolved_product)) {
                         desired_product = resolved_product;
                     }
                     if (desired_product != g_btstack_presented_product_id[iface]) {
@@ -3732,6 +3767,14 @@ static const uint8_t * transport_stack_usb_report_descriptor_locked(
                             aug_descriptor,
                             (uint16_t)sizeof(aug_descriptor)
                         );
+                    } else if (apple_mouse_is_supported(usb_vendor_id, usb_product_id)) {
+                        aug_len = apple_mouse_augment_descriptor(
+                            usb_product_id,
+                            descriptor,
+                            descriptor_len,
+                            aug_descriptor,
+                            (uint16_t)sizeof(aug_descriptor)
+                        );
                     } else if (apple_trackpad_is_supported(usb_vendor_id, usb_product_id)) {
                         aug_len = apple_trackpad_augment_descriptor(
                             usb_product_id,
@@ -3878,7 +3921,23 @@ static bool transport_stack_send_usb_report_locked(
         return false;
     }
 
-    return usb_runtime_send_in_report(interface_number, remapped_report, remapped_report_len);
+    usb_runtime_merge_fn merge = NULL;
+#ifdef APP_HAS_BTSTACK
+    /* Report IDs are local to each device. Only opt in a recognized mouse. */
+    if (remapped_report_len == APPLE_MOUSE_REPORT_LEN
+        && remapped_report[0] == APPLE_MOUSE_REPORT_ID) {
+        hid_transport_usb_interface_plan_t plan = {0};
+        uint16_t vid = 0U;
+        uint16_t pid = 0U;
+        if (hid_transport_runtime_usb_interface_plan_get(&g_transport_runtime, interface_number, &plan)
+            && plan.bt_link_type == HID_TRANSPORT_BT_LINK_TYPE_CLASSIC
+            && transport_stack_classic_session_usb_id(plan.hid_cid, &vid, &pid)
+            && apple_mouse_is_supported(vid, pid)) {
+            merge = apple_mouse_merge_reports;
+        }
+    }
+#endif
+    return usb_runtime_send_in_report(interface_number, remapped_report, remapped_report_len, merge);
 }
 
 static bool transport_stack_send_bt_report_locked(

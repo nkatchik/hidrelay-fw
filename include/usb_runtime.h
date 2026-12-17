@@ -18,10 +18,14 @@ bool usb_runtime_is_initialized(void);
 void usb_runtime_poll(void);
 void usb_runtime_mark_descriptor_activity(void);
 uint32_t usb_runtime_descriptor_activity_count(void);
+/* Optional for adjacent, equal-length reports on one interface. A failed
+ * merge must leave the queued bytes unchanged so both can be delivered. */
+typedef bool (*usb_runtime_merge_fn)(uint8_t * queued, const uint8_t * next, uint16_t len);
 bool usb_runtime_send_in_report(
     uint8_t interface_number,
     const uint8_t * report,
-    uint16_t report_len
+    uint16_t report_len,
+    usb_runtime_merge_fn merge
 );
 void usb_runtime_request_reenumeration(void);
 bool usb_runtime_diag_write(

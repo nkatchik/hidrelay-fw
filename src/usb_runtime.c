@@ -46,6 +46,7 @@ enum {
 typedef struct {
     uint8_t interface_number;
     uint16_t report_len;
+    usb_runtime_merge_fn merge;
     uint8_t report[HID_TRANSPORT_REPORT_MAX_LEN];
 } usb_runtime_in_report_t;
 
@@ -157,7 +158,8 @@ static bool usb_runtime_try_send_in_report(
 static bool usb_runtime_queue_in_report(
     uint8_t interface_number,
     const uint8_t * report,
-    uint16_t report_len
+    uint16_t report_len,
+    usb_runtime_merge_fn merge
 ) {
     usb_runtime_in_report_t * queued_report = NULL;
 
@@ -169,6 +171,18 @@ static bool usb_runtime_queue_in_report(
         return false;
     }
 
+    /* Only the last unsent packet is mutable. Never change an in-flight
+     * transfer or move input across another interface's queued events. */
+    if (merge != NULL && g_usb_runtime_in_report_queue_count != 0U) {
+        const uint8_t last = (uint8_t)((g_usb_runtime_in_report_queue_tail
+            + USB_RUNTIME_IN_REPORT_QUEUE_SIZE - 1U) % USB_RUNTIME_IN_REPORT_QUEUE_SIZE);
+        usb_runtime_in_report_t * prev = &g_usb_runtime_in_report_queue[last];
+        if (prev->interface_number == interface_number && prev->merge == merge
+            && prev->report_len == report_len && merge(prev->report, report, report_len)) {
+            return true;
+        }
+    }
+
     if (g_usb_runtime_in_report_queue_count >= USB_RUNTIME_IN_REPORT_QUEUE_SIZE) {
         return false;
     }
@@ -177,6 +191,7 @@ static bool usb_runtime_queue_in_report(
     (void)memset(queued_report, 0, sizeof(*queued_report));
     queued_report->interface_number = interface_number;
     queued_report->report_len = report_len;
+    queued_report->merge = merge;
     if (report_len > 0U) {
         (void)memcpy(queued_report->report, report, report_len);
     }
@@ -271,7 +286,8 @@ void usb_runtime_poll(void) {
 bool usb_runtime_send_in_report(
     uint8_t interface_number,
     const uint8_t * report,
-    uint16_t report_len
+    uint16_t report_len,
+    usb_runtime_merge_fn merge
 ) {
 #ifdef APP_HAS_TINYUSB
     if ((report_len > 0U) && (report == NULL)) {
@@ -301,11 +317,12 @@ bool usb_runtime_send_in_report(
         return true;
     }
 
-    return usb_runtime_queue_in_report(interface_number, report, report_len);
+    return usb_runtime_queue_in_report(interface_number, report, report_len, merge);
 #else
     (void)interface_number;
     (void)report;
     (void)report_len;
+    (void)merge;
     return false;
 #endif
 }
