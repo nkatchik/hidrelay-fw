@@ -30,7 +30,10 @@
                 "isDefault": false,
                 "kind": "build"
             },
-            "label": "🗑️ Clean (Full)",
+            "icon": {
+                "id": "trash"
+            },
+            "label": "Clean (Full)",
             "presentation": {
                 "clear": true,
                 "echo": false,
@@ -44,7 +47,10 @@
                 "isDefault": false,
                 "kind": "build"
             },
-            "label": "🗑️ Clean",
+            "icon": {
+                "id": "trash"
+            },
+            "label": "Clean",
             "presentation": {
                 "clear": true,
                 "echo": false,
@@ -58,7 +64,10 @@
                 "isDefault": true,
                 "kind": "build"
             },
-            "label": "🛠️ Build",
+            "icon": {
+                "id": "tools"
+            },
+            "label": "Build",
             "presentation": {
                 "clear": true,
                 "echo": false,
@@ -66,27 +75,16 @@
             },
             "type": "shell"
         },
-        // {
-        //     "command": "make build APP_PLATFORM=${input:appPlatform} APP_DEBUG_WIPE_ALL_ON_BOOT=1 tool-cache-probe tool-diag-capture && echo '✅ Build successful' || echo '❌ Build failed'",
-        //     "group": {
-        //         "isDefault": true,
-        //         "kind": "build"
-        //     },
-        //     "label": "🛠️🐞 Build",
-        //     "presentation": {
-        //         "clear": true,
-        //         "echo": false,
-        //         "showReuseMessage": false
-        //     },
-        //     "type": "shell"
-        // },
         {
             "command": "make test-host && echo '✅ Tests clear' || echo '❌ Tests failed'",
             "group": {
                 "isDefault": false,
                 "kind": "test"
             },
-            "label": "🧪 Test",
+            "icon": {
+                "id": "beaker"
+            },
+            "label": "Test",
             "presentation": {
                 "clear": true,
                 "echo": false,
@@ -100,7 +98,10 @@
                 "isDefault": false,
                 "kind": "none"
             },
-            "label": "⚡ Flash",
+            "icon": {
+                "id": "chip"
+            },
+            "label": "Flash",
             "presentation": {
                 "clear": true,
                 "echo": false,
