@@ -231,8 +231,8 @@ typedef struct {
     apple_mouse_state_t mouse_state;
 } transport_stack_classic_session_t;
 
-static uint8_t g_btstack_classic_hid_descriptor_storage[1024] = {0};
-static uint8_t g_btstack_le_hid_descriptor_storage[1024] = {0};
+static uint8_t g_btstack_classic_hid_descriptor_storage[HID_TRANSPORT_DESCRIPTOR_MAX_LEN] = {0};
+static uint8_t g_btstack_le_hid_descriptor_storage[HID_TRANSPORT_DESCRIPTOR_MAX_LEN] = {0};
 static btstack_packet_callback_registration_t g_btstack_hci_event_callback_registration = {0};
 static btstack_packet_callback_registration_t g_btstack_sm_event_callback_registration = {0};
 static bool g_btstack_available = false;
@@ -287,15 +287,6 @@ enum {
     TRANSPORT_STACK_APPLE_USB_VENDOR_ID = 0x05ACU,
 };
 
-/*
- * product_id of the recognized Apple device whose augmented descriptor is
- * currently presented to USB on each interface (0 = none/un-augmented).
- * Re-enumeration to swap in the augmented descriptor is requested only when
- * this would change, so reconnecting the same device does not re-enumerate.
- * Reset whenever the interface topology changes (transport_stack_set_usb_plan)
- * so the augmentation is re-applied against the new presentation.
- */
-static uint16_t g_btstack_presented_product_id[HID_TRANSPORT_MAX_INTERFACE] = {0};
 static bd_addr_t g_btstack_device_id_query_addr = {0};
 /* Connection the in-flight Device ID query belongs to, so its result lands on
  * the right session when more than one device is connected. */
@@ -317,24 +308,6 @@ static btstack_context_callback_registration_t g_btstack_device_id_sdp_request;
 static bool g_btstack_device_id_query_deferred = false;
 static uint16_t g_btstack_device_id_deferred_hid_cid = 0U;
 static bd_addr_t g_btstack_device_id_deferred_addr = {0};
-/*
- * Last descriptor actually served to the USB host, per exported interface,
- * stamped with the device it belongs to. Served again whenever the live
- * BTstack descriptor storage cannot provide one for the same device: during a
- * warm interface window (link down, interface still exported), after a raced
- * SDP descriptor fetch on a fast reconnect, or when the host re-reads
- * descriptors (e.g. resume from sleep) while the link is re-establishing.
- * Keeping the served bytes stable is what keeps the host's view of the
- * interface usable across those gaps. Cleared on init and forget.
- */
-typedef struct {
-    bool valid;
-    pair_device_id_t device_id;
-    uint16_t len;
-    uint8_t bytes[1024];
-} transport_stack_descriptor_cache_t;
-static transport_stack_descriptor_cache_t g_btstack_descriptor_cache[HID_TRANSPORT_MAX_INTERFACE] =
-    {0};
 static transport_stack_connect_mode_t g_btstack_connect_mode = TRANSPORT_STACK_CONNECT_MODE_NONE;
 static transport_stack_pairing_failure_phase_t g_btstack_pairing_failure_phase =
     TRANSPORT_STACK_PAIRING_FAILURE_PHASE_NONE;
@@ -1687,18 +1660,26 @@ static void transport_stack_emit_classic_report_event(uint8_t * packet) {
 
     uint16_t usb_vendor_id = 0U;
     uint16_t usb_product_id = 0U;
-    const bool usb_id_valid =
-        transport_stack_classic_session_usb_id(hid_cid, &usb_vendor_id, &usb_product_id);
+    if (!transport_stack_classic_session_usb_id(hid_cid, &usb_vendor_id, &usb_product_id)) {
+        /* Until fresh SDP identification, keep input on the report IDs
+         * already advertised for this device. Only Apple devices have an
+         * augmented descriptor. Never send feature writes on this hint. */
+        const hid_transport_descriptor_t * presented =
+            hid_transport_runtime_classic_descriptor(&g_transport_runtime, hid_cid);
+        if ((presented != NULL) && (presented->product_id != 0U)) {
+            usb_vendor_id = TRANSPORT_STACK_APPLE_USB_VENDOR_ID;
+            usb_product_id = presented->product_id;
+        }
+    }
 
     /* Decode Magic Mouse vendor frames before the transport length limit. */
-    if (usb_id_valid && apple_mouse_is_supported(usb_vendor_id, usb_product_id)) {
+    if (apple_mouse_is_supported(usb_vendor_id, usb_product_id)) {
         transport_stack_classic_session_t * session =
             transport_stack_classic_session_by_hid_cid(hid_cid);
         uint8_t mouse_out[APPLE_MOUSE_REPORT_LEN];
         uint16_t mouse_out_len = 0U;
 
-        if (session
-            != NULL
+        if ((session != NULL)
             && apple_mouse_process_report(
                 &session->mouse_state,
                 usb_product_id,
@@ -1724,7 +1705,7 @@ static void transport_stack_emit_classic_report_event(uint8_t * packet) {
      * gesture input, not host-consumable reports. Basic pointer input also
      * uses the synthesized mouse collection. Unrelated reports pass through.
      */
-    if (usb_id_valid && apple_trackpad_is_supported(usb_vendor_id, usb_product_id)) {
+    if (apple_trackpad_is_supported(usb_vendor_id, usb_product_id)) {
         apple_trackpad_out_t trackpad_out = {0};
 
         if (!g_apple_trackpad_state.initialized
@@ -1771,7 +1752,7 @@ static void transport_stack_emit_classic_report_event(uint8_t * packet) {
      * The transform may also emit a second aux report on press/release, so both
      * are pushed as separate USB reports on the same interface.
      */
-    if (usb_id_valid && apple_keyboard_is_supported(usb_vendor_id, usb_product_id)) {
+    if (apple_keyboard_is_supported(usb_vendor_id, usb_product_id)) {
         uint8_t kbd[HID_TRANSPORT_REPORT_MAX_LEN];
         uint8_t aux[APPLE_KEYBOARD_AUX_REPORT_LEN];
         uint16_t kbd_len = 0U;
@@ -2569,7 +2550,6 @@ static void transport_stack_device_id_sdp_handler(
                 transport_stack_classic_session_t * session =
                     transport_stack_classic_session_by_hid_cid(g_btstack_device_id_query_hid_cid);
                 const uint16_t resolved_product = g_btstack_device_id_product_id;
-                uint8_t iface = 0U;
 
                 if (session == NULL) {
                     /* Connection closed while the query was in flight. */
@@ -2579,43 +2559,28 @@ static void transport_stack_device_id_sdp_handler(
                 session->usb_product_id = resolved_product;
                 session->usb_id_valid = true;
 
-                if (apple_trackpad_is_supported(usb_vendor_id, resolved_product)
-                    || apple_mouse_is_supported(usb_vendor_id, resolved_product)) {
+                const bool pointing_device =
+                    apple_trackpad_is_supported(usb_vendor_id, resolved_product)
+                    || apple_mouse_is_supported(usb_vendor_id, resolved_product);
+                if (pointing_device) {
                     session->mt_enable_pending = true;
                     session->mt_enable_attempts = 0U;
                     session->mt_enable_next_attempt_ms = g_btstack_now_ms;
                     transport_stack_try_send_mt_enable(session, true);
                 }
 
-                /*
-                 * Re-enumerate to swap in the augmented descriptor only when the
-                 * recognized device on this interface actually changes --
-                 * reconnecting the same one presents the identical descriptor,
-                 * so skipping the re-enumeration keeps the interface mounted and
-                 * avoids the churn that wedged the HID endpoint on a fast off/on.
-                 */
-                for (iface = 0U; iface < HID_TRANSPORT_MAX_INTERFACE; iface++) {
-                    hid_transport_usb_interface_plan_t plan = {0};
-                    uint16_t desired_product = 0U;
-
-                    if (!hid_transport_runtime_usb_interface_plan_get(
-                            &g_transport_runtime,
-                            iface,
-                            &plan
-                        )
-                        || (plan.hid_cid != session->hid_cid)) {
-                        continue;
-                    }
-                    if (apple_keyboard_is_supported(usb_vendor_id, resolved_product)
-                        || apple_trackpad_is_supported(usb_vendor_id, resolved_product)
-                        || apple_mouse_is_supported(usb_vendor_id, resolved_product)) {
-                        desired_product = resolved_product;
-                    }
-                    if (desired_product != g_btstack_presented_product_id[iface]) {
-                        g_btstack_presented_product_id[iface] = desired_product;
-                        usb_runtime_request_reenumeration();
-                    }
-                    break;
+                /* Compare against the descriptor actually served. A warm
+                 * reconnect with the same report IDs needs no USB detach. */
+                const hid_transport_descriptor_t * presented =
+                    hid_transport_runtime_classic_descriptor(
+                        &g_transport_runtime,
+                        session->hid_cid
+                    );
+                const bool augment =
+                    pointing_device || apple_keyboard_is_supported(usb_vendor_id, resolved_product);
+                const uint16_t desired_product = augment ? resolved_product : 0U;
+                if ((presented != NULL) && (presented->product_id != desired_product)) {
+                    usb_runtime_request_reenumeration();
                 }
                 platform_hang_checkpoint_bt(TRANSPORT_STACK_HANG_BT_RECOGNITION_DONE);
             }
@@ -2933,39 +2898,15 @@ static void transport_stack_packet_handler(
                             descriptor_hid_cid
                         );
                     }
-                    /*
-                     * If this device's descriptor bytes have never been served to
-                     * the host (no cache entry), the host may have enumerated the
-                     * interface while the descriptor was still in flight and read
-                     * nothing. Re-enumerate once so it reads the real bytes; on a
-                     * reconnect of a known device the cache is already valid and
-                     * no re-enumeration happens.
-                     */
-                    {
-                        uint8_t iface = 0U;
-
-                        for (iface = 0U; iface < HID_TRANSPORT_MAX_INTERFACE; iface++) {
-                            hid_transport_usb_interface_plan_t plan = {0};
-
-                            if (!hid_transport_runtime_usb_interface_plan_get(
-                                    &g_transport_runtime,
-                                    iface,
-                                    &plan
-                                )
-                                || (plan.hid_cid != descriptor_hid_cid)) {
-                                continue;
-                            }
-                            if (!g_btstack_descriptor_cache[iface].valid
-                                || (memcmp(
-                                        g_btstack_descriptor_cache[iface].device_id.bytes,
-                                        plan.device_id.bytes,
-                                        sizeof(plan.device_id.bytes)
-                                    )
-                                    != 0)) {
-                                usb_runtime_request_reenumeration();
-                            }
-                            break;
-                        }
+                    /* A cold host may have read the generic fallback while
+                     * the native descriptor was still in flight. */
+                    const hid_transport_descriptor_t * presented =
+                        hid_transport_runtime_classic_descriptor(
+                            &g_transport_runtime,
+                            descriptor_hid_cid
+                        );
+                    if ((presented != NULL) && (presented->len == 0U)) {
+                        usb_runtime_request_reenumeration();
                     }
                 } break;
                 case HID_SUBEVENT_GET_PROTOCOL_RESPONSE:
@@ -3039,11 +2980,9 @@ static bool transport_stack_init_locked(void) {
     g_btstack_pairing_attempt_consumed = false;
     g_btstack_pairing_auth_attempted = false;
     g_btstack_classic_candidate_con_handle = HCI_CON_HANDLE_INVALID;
-    (void)memset(g_btstack_presented_product_id, 0, sizeof(g_btstack_presented_product_id));
     g_btstack_device_id_query_deferred = false;
     g_btstack_device_id_deferred_hid_cid = 0U;
     g_btstack_device_id_query_hid_cid = 0U;
-    (void)memset(g_btstack_descriptor_cache, 0, sizeof(g_btstack_descriptor_cache));
     g_btstack_pairing_link_type = HID_TRANSPORT_BT_LINK_TYPE_UNKNOWN;
     g_btstack_inquiry_active = false;
     g_btstack_scan_active = false;
@@ -3298,14 +3237,6 @@ static void transport_stack_set_usb_plan_locked(
     }
 
     if (descriptor_changed) {
-        /*
-         * The exported interface topology changed (a device connected, was
-         * dropped after its warm grace expired, or its base descriptor changed),
-         * so the host re-reads descriptors. Clear the presented-augmentation
-         * signatures so recognized devices re-apply their augmented descriptors
-         * against the new presentation.
-         */
-        (void)memset(g_btstack_presented_product_id, 0, sizeof(g_btstack_presented_product_id));
         usb_runtime_request_reenumeration();
     }
 }
@@ -3607,25 +3538,7 @@ static bool transport_stack_forget_device_locked(const pair_device_id_t * device
         }
     }
 
-    {
-        uint8_t cache_index = 0U;
-
-        for (cache_index = 0U; cache_index < HID_TRANSPORT_MAX_INTERFACE; cache_index++) {
-            if (g_btstack_descriptor_cache[cache_index].valid
-                && (memcmp(
-                        g_btstack_descriptor_cache[cache_index].device_id.bytes,
-                        device_id->bytes,
-                        sizeof(device_id->bytes)
-                    )
-                    == 0)) {
-                (void)memset(
-                    &g_btstack_descriptor_cache[cache_index],
-                    0,
-                    sizeof(g_btstack_descriptor_cache[cache_index])
-                );
-            }
-        }
-    }
+    hid_transport_runtime_forget_descriptor(&g_transport_runtime, device_id);
 
     gap_drop_link_key_for_bd_addr(device_addr);
     gap_delete_bonding(BD_ADDR_TYPE_ACL, device_addr);
@@ -3665,188 +3578,91 @@ uint8_t transport_stack_usb_interface_count(void) {
     return interface_count;
 }
 
-static void transport_stack_descriptor_cache_store(
-    uint8_t interface_number,
-    const pair_device_id_t * device_id,
-    const uint8_t * bytes,
-    uint16_t len
-) {
-    transport_stack_descriptor_cache_t * slot = NULL;
-
-    if ((interface_number >= HID_TRANSPORT_MAX_INTERFACE)
-        || !transport_stack_device_id_valid(device_id)
-        || (bytes == NULL)
-        || (len == 0U)
-        || (len > (uint16_t)sizeof(g_btstack_descriptor_cache[0].bytes))) {
-        return;
-    }
-
-    slot = &g_btstack_descriptor_cache[interface_number];
-    if (slot->valid
-        && (slot->len == len)
-        && (memcmp(slot->device_id.bytes, device_id->bytes, sizeof(slot->device_id.bytes)) == 0)
-        && (memcmp(slot->bytes, bytes, len) == 0)) {
-        return;
-    }
-
-    slot->device_id = *device_id;
-    (void)memcpy(slot->bytes, bytes, len);
-    slot->len = len;
-    slot->valid = true;
-}
-
 static const uint8_t * transport_stack_usb_report_descriptor_locked(
     uint8_t interface_number,
     uint16_t * out_len
 ) {
-    hid_transport_usb_interface_plan_t interface_plan = {0};
-    uint16_t fallback_len = 0U;
-
-    if (out_len != NULL) {
-        *out_len = 0U;
-    }
+    hid_transport_usb_interface_plan_t plan = {0};
+    const uint8_t * descriptor = NULL;
+    uint16_t len = 0U;
+    uint16_t augmented_product = 0U;
+    bool identity_pending = false;
 
     if (!hid_transport_runtime_usb_interface_plan_get(
             &g_transport_runtime,
             interface_number,
-            &interface_plan
+            &plan
         )) {
+        if (out_len != NULL) {
+            *out_len = 0U;
+        }
         return NULL;
     }
 
-    fallback_len = interface_plan.report_descriptor_len;
-
 #ifdef APP_HAS_BTSTACK
-    {
-        const uint16_t hid_cid = interface_plan.hid_cid;
-        const uint8_t bt_link_type = interface_plan.bt_link_type;
+    if ((plan.hid_cid != 0U) && (plan.bt_link_type == HID_TRANSPORT_BT_LINK_TYPE_LE)) {
+        descriptor = hids_client_descriptor_storage_get_descriptor_data(
+            plan.hid_cid,
+            TRANSPORT_STACK_LE_HIDS_SERVICE_INDEX
+        );
+        len = hids_client_descriptor_storage_get_descriptor_len(
+            plan.hid_cid,
+            TRANSPORT_STACK_LE_HIDS_SERVICE_INDEX
+        );
+    } else if ((plan.hid_cid != 0U) && (plan.bt_link_type == HID_TRANSPORT_BT_LINK_TYPE_CLASSIC)) {
+        uint16_t vendor_id = 0U;
+        uint16_t product_id = 0U;
+        descriptor = hid_descriptor_storage_get_descriptor_data(plan.hid_cid);
+        len = hid_descriptor_storage_get_descriptor_len(plan.hid_cid);
+        identity_pending =
+            !transport_stack_classic_session_usb_id(plan.hid_cid, &vendor_id, &product_id);
 
-        if (hid_cid != 0U) {
-            const uint8_t * descriptor = NULL;
-            uint16_t descriptor_len = 0U;
-
-            if (bt_link_type == HID_TRANSPORT_BT_LINK_TYPE_CLASSIC) {
-                descriptor = hid_descriptor_storage_get_descriptor_data(hid_cid);
-                descriptor_len = hid_descriptor_storage_get_descriptor_len(hid_cid);
-            } else if (bt_link_type == HID_TRANSPORT_BT_LINK_TYPE_LE) {
-                descriptor = hids_client_descriptor_storage_get_descriptor_data(
-                    hid_cid,
-                    TRANSPORT_STACK_LE_HIDS_SERVICE_INDEX
-                );
-                descriptor_len = hids_client_descriptor_storage_get_descriptor_len(
-                    hid_cid,
-                    TRANSPORT_STACK_LE_HIDS_SERVICE_INDEX
-                );
-            }
-
-            if ((descriptor != NULL) && (descriptor_len > 0U)) {
-                /*
-                 * For recognized Apple devices, present the device's own
-                 * descriptor augmented with relay-authored collections: an
-                 * Apple-vendor/consumer collection for the keyboard top-row
-                 * remap, or the synthesized mouse collection the trackpad
-                 * gesture engine emits into (the native BT descriptors
-                 * declare none of those usages).
-                 */
-                uint16_t usb_vendor_id = 0U;
-                uint16_t usb_product_id = 0U;
-                const bool usb_id_valid = transport_stack_classic_session_usb_id(
-                    hid_cid,
-                    &usb_vendor_id,
-                    &usb_product_id
-                );
-
-                if ((bt_link_type == HID_TRANSPORT_BT_LINK_TYPE_CLASSIC) && usb_id_valid) {
-                    static uint8_t aug_descriptor[1024];
-                    uint16_t aug_len = 0U;
-
-                    if (apple_keyboard_is_supported(usb_vendor_id, usb_product_id)) {
-                        aug_len = apple_keyboard_augment_descriptor(
-                            usb_product_id,
-                            descriptor,
-                            descriptor_len,
-                            aug_descriptor,
-                            (uint16_t)sizeof(aug_descriptor)
-                        );
-                    } else if (apple_mouse_is_supported(usb_vendor_id, usb_product_id)) {
-                        aug_len = apple_mouse_augment_descriptor(
-                            usb_product_id,
-                            descriptor,
-                            descriptor_len,
-                            aug_descriptor,
-                            (uint16_t)sizeof(aug_descriptor)
-                        );
-                    } else if (apple_trackpad_is_supported(usb_vendor_id, usb_product_id)) {
-                        aug_len = apple_trackpad_augment_descriptor(
-                            usb_product_id,
-                            descriptor,
-                            descriptor_len,
-                            aug_descriptor,
-                            (uint16_t)sizeof(aug_descriptor)
-                        );
-                    }
-
-                    if (aug_len > 0U) {
-                        transport_stack_descriptor_cache_store(
-                            interface_number,
-                            &interface_plan.device_id,
-                            aug_descriptor,
-                            aug_len
-                        );
-                        if (out_len != NULL) {
-                            *out_len = aug_len;
-                        }
-                        return aug_descriptor;
-                    }
-                }
-
-                transport_stack_descriptor_cache_store(
-                    interface_number,
-                    &interface_plan.device_id,
+        if (!identity_pending && (descriptor != NULL) && (len > 0U)) {
+            static uint8_t augmented[HID_TRANSPORT_DESCRIPTOR_MAX_LEN];
+            uint16_t aug_len = 0U;
+            if (apple_keyboard_is_supported(vendor_id, product_id)) {
+                aug_len = apple_keyboard_augment_descriptor(
+                    product_id,
                     descriptor,
-                    descriptor_len
+                    len,
+                    augmented,
+                    sizeof(augmented)
                 );
-                if (out_len != NULL) {
-                    *out_len = descriptor_len;
-                }
-
-                return descriptor;
+            } else if (apple_mouse_is_supported(vendor_id, product_id)) {
+                aug_len = apple_mouse_augment_descriptor(
+                    product_id,
+                    descriptor,
+                    len,
+                    augmented,
+                    sizeof(augmented)
+                );
+            } else if (apple_trackpad_is_supported(vendor_id, product_id)) {
+                aug_len = apple_trackpad_augment_descriptor(
+                    product_id,
+                    descriptor,
+                    len,
+                    augmented,
+                    sizeof(augmented)
+                );
             }
-        }
-    }
-
-    /*
-     * No live descriptor (link down during a warm interface window, or the
-     * descriptor SDP fetch has not landed for this connection): serve the bytes
-     * last served for the same device on this interface, so the host's view of
-     * the interface stays consistent instead of collapsing to an empty
-     * descriptor.
-     */
-    if (interface_number < HID_TRANSPORT_MAX_INTERFACE) {
-        const transport_stack_descriptor_cache_t * cache =
-            &g_btstack_descriptor_cache[interface_number];
-
-        if (cache->valid
-            && (cache->len > 0U)
-            && (memcmp(
-                    cache->device_id.bytes,
-                    interface_plan.device_id.bytes,
-                    sizeof(cache->device_id.bytes)
-                )
-                == 0)) {
-            if (out_len != NULL) {
-                *out_len = cache->len;
+            if (aug_len > 0U) {
+                descriptor = augmented;
+                len = aug_len;
+                augmented_product = product_id;
             }
-            return cache->bytes;
         }
     }
 #endif
 
-    if (out_len != NULL) {
-        *out_len = fallback_len;
-    }
-
-    return NULL;
+    return hid_transport_runtime_present_descriptor(
+        &g_transport_runtime,
+        interface_number,
+        descriptor,
+        len,
+        augmented_product,
+        identity_pending,
+        out_len
+    );
 }
 
 uint16_t transport_stack_usb_report_descriptor_len(uint8_t interface_number) {

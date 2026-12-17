@@ -33,8 +33,8 @@ static uint8_t hid_transport_runtime_report_remap_profile(
     /*
      * The policy decision below re-parses the full report descriptor (and the
      * descriptor callback may rebuild it); doing that per relayed report
-     * dominates the per-report cost. Serve the cached profile; set_usb_plan
-     * invalidates it whenever the descriptor or protocol mode can change.
+     * dominates the per-report cost. Cache it until the interface plan or
+     * the descriptor presented to the host changes.
      */
     if (cacheable && runtime->remap_profile_valid[interface_number]) {
         return runtime->remap_profile[interface_number];
@@ -104,6 +104,20 @@ bool hid_transport_runtime_set_usb_plan(
         return false;
     }
 
+    /* CIDs change across a warm reconnect. Keep a presentation only while
+     * the same device owns this interface with the same descriptor shape. */
+    for (uint8_t i = 0U; i < runtime->usb_interface_count; ++i) {
+        const hid_transport_usb_interface_plan_t * prev = &runtime->usb_interface_plan[i];
+        const hid_transport_usb_interface_plan_t * next = &next_plan[i];
+        if ((i >= interface_count)
+            || (prev->bt_link_type != next->bt_link_type)
+            || (prev->protocol_mode != next->protocol_mode)
+            || (prev->report_descriptor_len != next->report_descriptor_len)
+            || !hid_transport_runtime_device_id_equal(&prev->device_id, &next->device_id)) {
+            (void)memset(&runtime->descriptor[i], 0, sizeof(runtime->descriptor[i]));
+        }
+    }
+
     runtime->usb_interface_count = interface_count;
     (void)memcpy(runtime->usb_interface_plan, next_plan, sizeof(runtime->usb_interface_plan));
     (void)memset(runtime->remap_profile_valid, 0, sizeof(runtime->remap_profile_valid));
@@ -139,6 +153,95 @@ bool hid_transport_runtime_usb_interface_plan_get(
 
     *out_plan = runtime->usb_interface_plan[interface_number];
     return true;
+}
+
+const uint8_t * hid_transport_runtime_present_descriptor(
+    hid_transport_runtime_t * runtime,
+    uint8_t interface_number,
+    const uint8_t * bytes,
+    uint16_t len,
+    uint16_t product_id,
+    bool identity_pending,
+    uint16_t * out_len
+) {
+    if (out_len != NULL) {
+        *out_len = 0U;
+    }
+    if ((runtime == NULL) || (interface_number >= runtime->usb_interface_count)) {
+        return NULL;
+    }
+
+    const hid_transport_usb_interface_plan_t * plan =
+        &runtime->usb_interface_plan[interface_number];
+    hid_transport_descriptor_t * slot = &runtime->descriptor[interface_number];
+    const bool wait_for_id = (plan->bt_link_type == HID_TRANSPORT_BT_LINK_TYPE_CLASSIC)
+        && identity_pending
+        && (slot->product_id != 0U);
+
+    /* A host can enumerate again while SDP is still running. Replacing
+     * an augmented descriptor with native bytes here would hide the
+     * relay report IDs until the next USB detach. */
+    if ((bytes == NULL) || (len == 0U) || wait_for_id) {
+        if (out_len != NULL) {
+            *out_len = (slot->len != 0U) ? slot->len : plan->report_descriptor_len;
+        }
+        return (slot->len != 0U) ? slot->bytes : NULL;
+    }
+
+    if (out_len != NULL) {
+        *out_len = len;
+    }
+    if ((len > sizeof(slot->bytes))
+        || hid_transport_runtime_device_id_equal(&plan->device_id, &(pair_device_id_t){0})) {
+        slot->len = 0U;
+        slot->product_id = 0U;
+        runtime->remap_profile_valid[interface_number] = false;
+        return bytes;
+    }
+    if ((slot->len != len)
+        || (slot->product_id != product_id)
+        || (memcmp(slot->bytes, bytes, len) != 0)) {
+        (void)memcpy(slot->bytes, bytes, len);
+        slot->len = len;
+        slot->product_id = product_id;
+        runtime->remap_profile_valid[interface_number] = false;
+    }
+    return slot->bytes;
+}
+
+const hid_transport_descriptor_t * hid_transport_runtime_classic_descriptor(
+    const hid_transport_runtime_t * runtime,
+    uint16_t hid_cid
+) {
+    if ((runtime == NULL) || (hid_cid == 0U)) {
+        return NULL;
+    }
+    for (uint8_t i = 0U; i < runtime->usb_interface_count; ++i) {
+        const hid_transport_usb_interface_plan_t * plan = &runtime->usb_interface_plan[i];
+        if ((plan->bt_link_type == HID_TRANSPORT_BT_LINK_TYPE_CLASSIC)
+            && (plan->hid_cid == hid_cid)) {
+            return &runtime->descriptor[i];
+        }
+    }
+    return NULL;
+}
+
+void hid_transport_runtime_forget_descriptor(
+    hid_transport_runtime_t * runtime,
+    const pair_device_id_t * device_id
+) {
+    if (runtime == NULL) {
+        return;
+    }
+    for (uint8_t i = 0U; i < runtime->usb_interface_count; ++i) {
+        if (hid_transport_runtime_device_id_equal(
+                &runtime->usb_interface_plan[i].device_id,
+                device_id
+            )) {
+            (void)memset(&runtime->descriptor[i], 0, sizeof(runtime->descriptor[i]));
+            runtime->remap_profile_valid[i] = false;
+        }
+    }
 }
 
 uint8_t hid_transport_runtime_usb_protocol_mode(

@@ -1729,6 +1729,121 @@ static bool app_replay_test_known_open_preserves_stored_hid_metadata(void) {
     );
 }
 
+static bool app_replay_test_warm_descriptor(void) {
+    hid_transport_runtime_t runtime;
+    hid_transport_usb_interface_plan_t plan[2] = {
+        {.hid_cid = 2U, .bt_link_type = HID_TRANSPORT_BT_LINK_TYPE_LE},
+        {.hid_cid = 1U, .bt_link_type = HID_TRANSPORT_BT_LINK_TYPE_CLASSIC}
+    };
+    const uint8_t native[] = {0x85U, 0x10U};
+    const uint8_t augmented[] = {0x85U, APPLE_MOUSE_REPORT_ID, 0x85U, 0x10U};
+    uint16_t len = 0U;
+    const uint8_t * bytes = NULL;
+    const hid_transport_descriptor_t * presented = NULL;
+
+    hid_transport_runtime_init(&runtime);
+    plan[0].device_id = app_replay_device_id(1U);
+    plan[1].device_id = app_replay_device_id(2U);
+    plan[1].report_descriptor_len = sizeof(native);
+    (void)hid_transport_runtime_set_usb_plan(&runtime, 2U, 2U, plan, NULL);
+    (void)hid_transport_runtime_present_descriptor(
+        &runtime,
+        1U,
+        augmented,
+        sizeof(augmented),
+        0x030DU,
+        false,
+        &len
+    );
+
+    /* The interface stays exported through disconnect and a new Classic
+     * CID. The LE device happens to have the same numeric CID. */
+    plan[1].hid_cid = 0U;
+    (void)hid_transport_runtime_set_usb_plan(&runtime, 2U, 2U, plan, NULL);
+    bytes = hid_transport_runtime_present_descriptor(&runtime, 1U, NULL, 0U, 0U, false, &len);
+    if (!app_replay_expect_true(
+            (bytes != NULL) && (len == sizeof(augmented)) && (memcmp(bytes, augmented, len) == 0),
+            "a warm interface retains its full report descriptor"
+        )) {
+        return false;
+    }
+    plan[1].hid_cid = 2U;
+    (void)hid_transport_runtime_set_usb_plan(&runtime, 2U, 2U, plan, NULL);
+    bytes = hid_transport_runtime_present_descriptor(
+        &runtime,
+        1U,
+        native,
+        sizeof(native),
+        0U,
+        true,
+        &len
+    );
+    presented = hid_transport_runtime_classic_descriptor(&runtime, 2U);
+    if (!app_replay_expect_true(
+            (bytes != NULL)
+                && (len == sizeof(augmented))
+                && (memcmp(bytes, augmented, len) == 0)
+                && (presented != NULL)
+                && (presented->product_id == 0x030DU)
+                && (hid_transport_runtime_classic_descriptor(&runtime, 1U) == NULL),
+            "an early USB read must not remove the relay ID while Device ID is pending"
+        )) {
+        return false;
+    }
+
+    /* Fresh identification can legitimately select the native descriptor. */
+    bytes = hid_transport_runtime_present_descriptor(
+        &runtime,
+        1U,
+        native,
+        sizeof(native),
+        0U,
+        false,
+        &len
+    );
+    if (!app_replay_expect_true(
+            (bytes != NULL)
+                && (len == sizeof(native))
+                && (memcmp(bytes, native, len) == 0)
+                && (presented->product_id == 0U),
+            "fresh identification supersedes the cached presentation"
+        )) {
+        return false;
+    }
+
+    (void)hid_transport_runtime_present_descriptor(
+        &runtime,
+        1U,
+        augmented,
+        sizeof(augmented),
+        0x030DU,
+        false,
+        NULL
+    );
+    plan[1].device_id = app_replay_device_id(3U);
+    (void)hid_transport_runtime_set_usb_plan(&runtime, 2U, 3U, plan, NULL);
+    bytes = hid_transport_runtime_present_descriptor(
+        &runtime,
+        1U,
+        native,
+        sizeof(native),
+        0U,
+        true,
+        &len
+    );
+    if (!app_replay_expect_true(
+            (bytes != NULL) && (len == sizeof(native)) && (memcmp(bytes, native, len) == 0),
+            "a different device reusing the interface starts with its own descriptor"
+        )) {
+        return false;
+    }
+    hid_transport_runtime_forget_descriptor(&runtime, &plan[1].device_id);
+    return app_replay_expect_true(
+        hid_transport_runtime_present_descriptor(&runtime, 1U, NULL, 0U, 0U, true, &len) == NULL,
+        "forgetting a device clears its cached descriptor"
+    );
+}
+
 static bool app_replay_test_runtime_report_queue_preserves_unforwarded_on_overflow(void) {
     hid_transport_runtime_t runtime = {0};
     hid_transport_event_t event = {0};
@@ -3870,6 +3985,7 @@ int main(void) {
             .fn = app_replay_test_reconnect_close_mismatched_link_falls_back_to_device},
         {.name = "known_open_preserves_stored_hid_metadata",
             .fn = app_replay_test_known_open_preserves_stored_hid_metadata},
+        {.name = "warm_descriptor", .fn = app_replay_test_warm_descriptor},
         {.name = "runtime_report_queue_preserves_unforwarded_on_overflow",
             .fn = app_replay_test_runtime_report_queue_preserves_unforwarded_on_overflow},
         {.name = "usb_bridge_tx_queue_buffers_report_burst",
