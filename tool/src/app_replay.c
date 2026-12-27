@@ -10,6 +10,9 @@
 #include "hid_device_map.h"
 #include "hid_report_policy.h"
 #include "hid_transport_runtime.h"
+#include "platform_api.h"
+#include "tusb.h"
+#include "usb_runtime.h"
 
 typedef bool (*app_replay_test_fn_t)(void);
 
@@ -3928,6 +3931,967 @@ static bool app_replay_test_trackpad_descriptor_augment(void) {
     );
 }
 
+/*
+ * Mouse battery level.
+ *
+ * Descriptors are written as hex text: a minimal mouse collection under the
+ * report ID the second-generation mice use, followed by a collection that
+ * declares report 0x90 one way or another.
+ */
+static const char * const g_app_replay_battery_mouse_tlc =
+    "05 01 09 02 a1 01 85 12 05 09 19 01 29 02 15 00 25 01 95 02 75 01 81 02 95 01 75 06 81 03"
+    " 05 01 09 30 09 31 15 81 25 7f 75 08 95 02 81 06 c0";
+/* As a Magic Mouse 2 declares it: three status bits, five bits of padding,
+ * then one byte of charge -- three Input items for a two-byte report. */
+static const char * const g_app_replay_battery_tlc =
+    "06 00 ff 09 14 a1 01 85 90 05 84 75 01 95 03 15 00 25 01 09 61 05 85 09 44 09 46 81 02"
+    " 95 05 81 01 75 08 95 01 15 00 26 ff 00 09 65 81 02 c0";
+
+enum {
+    APP_REPLAY_BATTERY_MOUSE_2 = 0x0269U,
+    APP_REPLAY_BATTERY_TRACKPAD_2 = 0x0265U,
+    APP_REPLAY_BATTERY_APPLE = 0x05ACU,
+    APP_REPLAY_BATTERY_PAYLOAD_BITS = 16U,
+    APP_REPLAY_BATTERY_RETRY_MS = 50U,
+    APP_REPLAY_BATTERY_HOST_READ_MS = 300U,
+};
+
+static uint16_t app_replay_hex(
+    const char * hex,
+    uint8_t * out,
+    uint16_t cap
+) {
+    uint16_t len = 0U;
+
+    while (*hex != '\0') {
+        unsigned int value = 0U;
+
+        if (*hex == ' ') {
+            hex++;
+            continue;
+        }
+
+        if ((len >= cap) || (sscanf(hex, "%2x", &value) != 1) || (hex[1] == '\0')) {
+            return 0U;
+        }
+
+        out[len] = (uint8_t)value;
+        len = (uint16_t)(len + 1U);
+        hex += 2;
+    }
+
+    return len;
+}
+
+/* The mouse collection plus battery_tlc, augmented the way the relay serves
+ * a Magic Mouse 2 descriptor to the USB host. */
+static uint16_t app_replay_battery_descriptor(
+    const char * battery_tlc,
+    uint8_t * out,
+    uint16_t cap
+) {
+    uint8_t native[192] = {0};
+    uint16_t len = app_replay_hex(g_app_replay_battery_mouse_tlc, native, sizeof(native));
+    const uint16_t battery_len =
+        app_replay_hex(battery_tlc, native + len, (uint16_t)(sizeof(native) - len));
+
+    if ((len == 0U) || ((battery_len == 0U) && (battery_tlc[0] != '\0'))) {
+        return 0U;
+    }
+
+    len = (uint16_t)(len + battery_len);
+    return apple_mouse_augment_descriptor(APP_REPLAY_BATTERY_MOUSE_2, native, len, out, cap);
+}
+
+static bool app_replay_battery_declared(
+    const char * battery_tlc,
+    uint8_t protocol_mode
+) {
+    uint8_t descriptor[320] = {0};
+    const uint16_t len = app_replay_battery_descriptor(battery_tlc, descriptor, sizeof(descriptor));
+
+    return (len != 0U)
+        && hid_report_policy_publishes_input_report(
+            descriptor,
+            len,
+            protocol_mode,
+            APPLE_MOUSE_BATTERY_REPORT_ID,
+            APP_REPLAY_BATTERY_PAYLOAD_BITS
+        );
+}
+
+typedef struct {
+    apple_mouse_battery_t battery;
+    apple_mouse_battery_link_t link;
+    uint8_t descriptor[320];
+} app_replay_battery_relay_t;
+
+/* An identified Magic Mouse 2 whose augmented descriptor the host has. */
+static bool app_replay_battery_relay_init(
+    app_replay_battery_relay_t * relay,
+    const char * battery_tlc
+) {
+    *relay = (app_replay_battery_relay_t){0};
+    relay->link.id_valid = true;
+    relay->link.vendor_id = APP_REPLAY_BATTERY_APPLE;
+    relay->link.product_id = APP_REPLAY_BATTERY_MOUSE_2;
+    relay->link.presented_product_id = APP_REPLAY_BATTERY_MOUSE_2;
+    relay->link.protocol_mode = HID_TRANSPORT_PROTOCOL_REPORT;
+    relay->link.descriptor = relay->descriptor;
+    relay->link.descriptor_len =
+        app_replay_battery_descriptor(battery_tlc, relay->descriptor, sizeof(relay->descriptor));
+    return relay->link.descriptor_len != 0U;
+}
+
+/*
+ * The two steps the transport stack performs around the battery rules, here
+ * against the real USB runtime on a fake TinyUSB: route an incoming report,
+ * and offer the held level from the poll loop.
+ */
+static bool app_replay_battery_relay_report(
+    app_replay_battery_relay_t * relay,
+    const uint8_t * report,
+    uint16_t report_len
+) {
+    if (apple_mouse_battery_on_report(&relay->battery, &relay->link, report, report_len)) {
+        return true;
+    }
+
+    (void)usb_runtime_send_in_report(0U, report, report_len, NULL);
+    return false;
+}
+
+static void app_replay_battery_relay_poll(app_replay_battery_relay_t * relay) {
+    const uint32_t mount_count = usb_runtime_mount_count();
+    const uint32_t now_ms = platform_uptime_ms();
+
+    if (apple_mouse_battery_offer(&relay->battery, &relay->link, mount_count, now_ms)) {
+        apple_mouse_battery_offered(
+            &relay->battery,
+            usb_runtime_send_in_report_now(
+                0U,
+                relay->battery.report,
+                (uint16_t)sizeof(relay->battery.report)
+            ),
+            mount_count,
+            now_ms
+        );
+    }
+
+    usb_runtime_poll();
+}
+
+/* Run relay and USB without a host reading the endpoint. */
+static void app_replay_battery_relay_run(
+    app_replay_battery_relay_t * relay,
+    uint32_t duration_ms
+) {
+    uint32_t elapsed_ms = 0U;
+
+    for (elapsed_ms = 0U; elapsed_ms < duration_ms; elapsed_ms++) {
+        app_replay_battery_relay_poll(relay);
+        fake_tusb_advance_ms(1U);
+    }
+}
+
+/* Run relay and USB with the host reading; returns how many battery reports
+ * it read and stores the first cap of them as status << 8 | percent. */
+static uint8_t app_replay_battery_host_reads(
+    app_replay_battery_relay_t * relay,
+    uint16_t * out_levels,
+    uint8_t cap
+) {
+    uint8_t count = 0U;
+    uint32_t elapsed_ms = 0U;
+
+    for (elapsed_ms = 0U; elapsed_ms < APP_REPLAY_BATTERY_HOST_READ_MS; elapsed_ms++) {
+        uint8_t report[FAKE_TUSB_REPORT_MAX_LEN] = {0};
+        uint16_t report_len = 0U;
+
+        app_replay_battery_relay_poll(relay);
+        if (fake_tusb_host_read(0U, report, &report_len)
+            && apple_mouse_is_battery_report(report, report_len)) {
+            if (count < cap) {
+                out_levels[count] = (uint16_t)(((uint16_t)report[1] << 8U) | report[2]);
+            }
+            count = (uint8_t)(count + 1U);
+        }
+        fake_tusb_advance_ms(1U);
+    }
+
+    return count;
+}
+
+static void app_replay_battery_usb_start(void) {
+    fake_tusb_reset();
+    (void)usb_runtime_init();
+    fake_tusb_host_mount();
+}
+
+static const uint8_t g_app_replay_battery_motion[] = {0x12U, 0x00U, 0x01U, 0x01U};
+static const uint8_t g_app_replay_battery_33[] = {0x90U, 0x00U, 0x21U};
+static const uint8_t g_app_replay_battery_32[] = {0x90U, 0x00U, 0x20U};
+static const uint8_t g_app_replay_battery_32_charging[] = {0x90U, 0x03U, 0x20U};
+static const uint8_t g_app_replay_battery_zero[] = {0x90U, 0x00U, 0x00U};
+
+/* A Classic report can arrive between the OPEN callback and app_tick.
+ * The retained address identifies the mouse, but only the new CID may
+ * publish its level. Exercise both sides of that boundary with a busy IN. */
+static bool app_replay_test_mouse_battery_before_open(void) {
+    hid_transport_runtime_t runtime;
+    hid_transport_usb_interface_plan_t plan = {
+        .hid_cid = 41U,
+        .bt_link_type = HID_TRANSPORT_BT_LINK_TYPE_CLASSIC,
+        .protocol_mode = HID_TRANSPORT_PROTOCOL_REPORT,
+        .device_id = app_replay_device_id(1U),
+    };
+    const pair_device_id_t other = app_replay_device_id(2U);
+    app_replay_battery_relay_t relay = {0};
+    uint16_t levels[2] = {0};
+    uint8_t payload[2] = {0};
+
+    if (!app_replay_battery_relay_init(&relay, g_app_replay_battery_tlc)) {
+        return false;
+    }
+    hid_transport_runtime_init(&runtime);
+    plan.report_descriptor_len = relay.link.descriptor_len;
+    (void)hid_transport_runtime_set_usb_plan(&runtime, 1U, 2U, &plan, NULL);
+    (void)hid_transport_runtime_present_descriptor(
+        &runtime,
+        0U,
+        relay.link.descriptor,
+        relay.link.descriptor_len,
+        APP_REPLAY_BATTERY_MOUSE_2,
+        false,
+        NULL
+    );
+    if (!app_replay_expect_true(
+            hid_transport_runtime_classic_binding(&runtime, &other, 41U).presented_product_id == 0U,
+            "a reused CID alone must not identify another device as a mouse"
+        )) {
+        return false;
+    }
+
+    plan.hid_cid = 0U;
+    (void)hid_transport_runtime_set_usb_plan(&runtime, 1U, 2U, &plan, NULL);
+    hid_transport_classic_binding_t binding =
+        hid_transport_runtime_classic_binding(&runtime, &plan.device_id, 42U);
+    relay.link = (apple_mouse_battery_link_t){.presented_product_id = binding.presented_product_id};
+    app_replay_battery_usb_start();
+    (void)app_replay_battery_relay_report(
+        &relay,
+        g_app_replay_battery_motion,
+        sizeof(g_app_replay_battery_motion)
+    );
+    if (!app_replay_expect_true(
+            (binding.descriptor == NULL)
+                && app_replay_battery_relay_report(
+                    &relay,
+                    g_app_replay_battery_33,
+                    sizeof(g_app_replay_battery_33)
+                )
+                && (apple_mouse_battery_get(&relay.battery, &relay.link, payload, sizeof(payload))
+                    == 0U),
+            "before OPEN the old presentation permits capture only"
+        )) {
+        return false;
+    }
+
+    plan.hid_cid = 42U;
+    (void)hid_transport_runtime_set_usb_plan(&runtime, 1U, 2U, &plan, NULL);
+    binding = hid_transport_runtime_classic_binding(&runtime, &plan.device_id, 42U);
+    if (!app_replay_expect_true(binding.descriptor != NULL, "OPEN binds the new CID")) {
+        return false;
+    }
+    relay.link.descriptor = binding.descriptor->bytes;
+    relay.link.descriptor_len = binding.descriptor->len;
+    relay.link.protocol_mode = binding.protocol_mode;
+    relay.link.presented_product_id = binding.presented_product_id;
+    (void)app_replay_battery_relay_report(
+        &relay,
+        g_app_replay_battery_32,
+        sizeof(g_app_replay_battery_32)
+    );
+    fake_tusb_host_mount();
+    return app_replay_expect_true(
+        (app_replay_battery_host_reads(&relay, levels, 2U) == 1U)
+            && (levels[0] == 32U)
+            && (apple_mouse_battery_get(&relay.battery, &relay.link, payload, sizeof(payload))
+                == 2U)
+            && (payload[1] == 32U),
+        "after remount both IN and GET_REPORT give only the newest level"
+    );
+}
+
+/*
+ * Warm reconnect: the mouse is back and already reporting, SDP has not named
+ * it yet. The augmented descriptor still presented for it identifies it, so
+ * its level is held, not forwarded into the shared queue.
+ */
+static bool app_replay_test_mouse_battery_warm_reconnect_before_sdp(void) {
+    app_replay_battery_relay_t relay = {0};
+    uint16_t levels[4] = {0};
+    bool ok = app_replay_battery_relay_init(&relay, g_app_replay_battery_tlc);
+
+    relay.link.id_valid = false;
+    relay.link.vendor_id = 0U;
+    relay.link.product_id = 0U;
+    app_replay_battery_usb_start();
+
+    /* One report in flight and one queued: the endpoint is busy. */
+    (void)app_replay_battery_relay_report(
+        &relay,
+        g_app_replay_battery_motion,
+        sizeof(g_app_replay_battery_motion)
+    );
+    (void)app_replay_battery_relay_report(
+        &relay,
+        g_app_replay_battery_motion,
+        sizeof(g_app_replay_battery_motion)
+    );
+    ok = ok
+        && app_replay_expect_true(
+            app_replay_battery_relay_report(
+                &relay,
+                g_app_replay_battery_33,
+                sizeof(g_app_replay_battery_33)
+            )
+                && app_replay_battery_relay_report(
+                    &relay,
+                    g_app_replay_battery_32,
+                    sizeof(g_app_replay_battery_32)
+                ),
+            "a level arriving before SDP completes is held on a warm reconnect"
+        )
+        && app_replay_expect_true(
+            (app_replay_battery_host_reads(&relay, levels, 4U) == 1U) && (levels[0] == 0x0020U),
+            "the host reads the latest level once, none from the shared queue"
+        );
+
+    /* SDP then confirms the identity: nothing changes for the host. */
+    relay.link.id_valid = true;
+    relay.link.vendor_id = APP_REPLAY_BATTERY_APPLE;
+    relay.link.product_id = APP_REPLAY_BATTERY_MOUSE_2;
+    ok = ok
+        && app_replay_expect_true(
+            app_replay_battery_host_reads(&relay, levels, 4U) == 0U,
+            "confirming the identity does not repeat the level"
+        );
+
+    /* A descriptor presented for another product names another device. */
+    ok = ok && app_replay_battery_relay_init(&relay, g_app_replay_battery_tlc);
+    relay.link.id_valid = false;
+    relay.link.presented_product_id = APP_REPLAY_BATTERY_TRACKPAD_2;
+    return ok
+        && app_replay_expect_true(
+            !apple_mouse_battery_on_report(
+                &relay.battery,
+                &relay.link,
+                g_app_replay_battery_33,
+                sizeof(g_app_replay_battery_33)
+            ) && !relay.battery.captured,
+            "a descriptor presented for another product is not a mouse hint"
+        );
+}
+
+/*
+ * A level waits behind a busy endpoint, a newer one replaces it, and the USB
+ * host changes underneath (KVM switch). The new host reads only the latest
+ * level, once -- and so does every later host.
+ */
+static bool app_replay_test_mouse_battery_busy_endpoint_remount(void) {
+    app_replay_battery_relay_t relay = {0};
+    uint16_t levels[4] = {0};
+    bool ok = app_replay_battery_relay_init(&relay, g_app_replay_battery_tlc);
+
+    app_replay_battery_usb_start();
+    (void)app_replay_battery_relay_report(
+        &relay,
+        g_app_replay_battery_motion,
+        sizeof(g_app_replay_battery_motion)
+    );
+    (void)app_replay_battery_relay_report(
+        &relay,
+        g_app_replay_battery_33,
+        sizeof(g_app_replay_battery_33)
+    );
+    app_replay_battery_relay_run(&relay, 120U);
+    ok = ok
+        && app_replay_expect_true(
+            relay.battery.unsent,
+            "a level stays held while the endpoint is busy"
+        );
+
+    (void)app_replay_battery_relay_report(
+        &relay,
+        g_app_replay_battery_32,
+        sizeof(g_app_replay_battery_32)
+    );
+    fake_tusb_host_mount();
+    ok = ok
+        && app_replay_expect_true(
+            (app_replay_battery_host_reads(&relay, levels, 4U) == 1U) && (levels[0] == 0x0020U),
+            "a new host reads only the latest level, once"
+        )
+        && app_replay_expect_true(
+            app_replay_battery_host_reads(&relay, levels, 4U) == 0U,
+            "the level is not repeated within a host session"
+        );
+
+    fake_tusb_host_mount();
+    return ok
+        && app_replay_expect_true(
+            (app_replay_battery_host_reads(&relay, levels, 4U) == 1U) && (levels[0] == 0x0020U),
+            "each later host session reads the held level once"
+        );
+}
+
+/*
+ * Cold connect: the first level arrives before anything names the device, so
+ * it is forwarded like any unknown report and a copy is kept. Naming the
+ * device swaps the descriptor, and that re-enumeration empties the queue.
+ */
+static bool app_replay_test_mouse_battery_cold_identification(void) {
+    app_replay_battery_relay_t relay = {0};
+    uint16_t levels[4] = {0};
+    bool ok = app_replay_battery_relay_init(&relay, g_app_replay_battery_tlc);
+    const apple_mouse_battery_link_t identified = relay.link;
+
+    relay.link = (apple_mouse_battery_link_t){.protocol_mode = HID_TRANSPORT_PROTOCOL_REPORT};
+    app_replay_battery_usb_start();
+    (void)app_replay_battery_relay_report(
+        &relay,
+        g_app_replay_battery_motion,
+        sizeof(g_app_replay_battery_motion)
+    );
+    ok = ok
+        && app_replay_expect_true(
+            !app_replay_battery_relay_report(
+                &relay,
+                g_app_replay_battery_33,
+                sizeof(g_app_replay_battery_33)
+            ) && relay.battery.captured,
+            "a level from a device not named yet is forwarded and copied"
+        );
+    app_replay_battery_relay_run(&relay, 10U);
+
+    relay.link = identified;
+    usb_runtime_request_reenumeration();
+    ok = ok
+        && app_replay_expect_true(
+            app_replay_battery_relay_report(
+                &relay,
+                g_app_replay_battery_32,
+                sizeof(g_app_replay_battery_32)
+            ),
+            "once named, the mouse's level is held"
+        );
+    app_replay_battery_relay_run(&relay, 400U);
+    fake_tusb_host_mount();
+    return ok
+        && app_replay_expect_true(
+            (app_replay_battery_host_reads(&relay, levels, 4U) == 1U) && (levels[0] == 0x0020U),
+            "after the re-enumeration the host reads the latest level once"
+        );
+}
+
+static bool app_replay_test_mouse_battery_unknown_device(void) {
+    app_replay_battery_relay_t relay = {0};
+    uint8_t payload[2] = {0};
+    bool ok = app_replay_battery_relay_init(&relay, g_app_replay_battery_tlc);
+
+    /* Nothing names the sender: forwarded, and never shown from the copy. */
+    relay.link.id_valid = false;
+    relay.link.presented_product_id = 0U;
+    ok = ok
+        && app_replay_expect_true(
+            !apple_mouse_battery_on_report(
+                &relay.battery,
+                &relay.link,
+                g_app_replay_battery_33,
+                sizeof(g_app_replay_battery_33)
+            )
+                && !apple_mouse_battery_offer(&relay.battery, &relay.link, 1U, 0U)
+                && (apple_mouse_battery_get(&relay.battery, &relay.link, payload, sizeof(payload))
+                    == 0U),
+            "report 0x90 from an unknown device is forwarded, not presented"
+        );
+
+    /* It turns out to be another vendor's device using the same report ID,
+     * even with the very same descriptor: the copy is dropped. */
+    relay.link.id_valid = true;
+    relay.link.vendor_id = 0x046DU;
+    relay.link.presented_product_id = APP_REPLAY_BATTERY_MOUSE_2;
+    ok = ok
+        && app_replay_expect_true(
+            !apple_mouse_battery_offer(&relay.battery, &relay.link, 1U, APP_REPLAY_BATTERY_RETRY_MS)
+                && !relay.battery.captured
+                && !apple_mouse_battery_on_report(
+                    &relay.battery,
+                    &relay.link,
+                    g_app_replay_battery_33,
+                    sizeof(g_app_replay_battery_33)
+                )
+                && !relay.battery.captured,
+            "another vendor's report 0x90 is never held"
+        );
+
+    /* An Apple device that is not a second-generation mouse. */
+    relay.link.vendor_id = APP_REPLAY_BATTERY_APPLE;
+    relay.link.product_id = APP_REPLAY_BATTERY_TRACKPAD_2;
+    ok = ok
+        && app_replay_expect_true(
+            !apple_mouse_battery_on_report(
+                &relay.battery,
+                &relay.link,
+                g_app_replay_battery_33,
+                sizeof(g_app_replay_battery_33)
+            ),
+            "other Apple devices keep their report 0x90"
+        );
+
+    /* The mouse's other reports, and a 0x90 of another length. */
+    relay.link.product_id = APP_REPLAY_BATTERY_MOUSE_2;
+    return ok
+        && app_replay_expect_true(
+            !apple_mouse_battery_on_report(
+                &relay.battery,
+                &relay.link,
+                g_app_replay_battery_motion,
+                sizeof(g_app_replay_battery_motion)
+            )
+                && !apple_mouse_battery_on_report(
+                    &relay.battery,
+                    &relay.link,
+                    g_app_replay_battery_33,
+                    sizeof(g_app_replay_battery_33) - 1U
+                )
+                && !relay.battery.captured,
+            "only a three-byte report 0x90 is a battery level"
+        );
+}
+
+/* What must hold whenever the descriptor does not declare the report the
+ * relay would send: no input report and no GET_REPORT answer. */
+static bool app_replay_battery_withheld(
+    const char * battery_tlc,
+    const char * message
+) {
+    app_replay_battery_relay_t relay = {0};
+    uint8_t payload[2] = {0};
+
+    return app_replay_expect_true(
+        app_replay_battery_relay_init(&relay, battery_tlc)
+            && !app_replay_battery_declared(battery_tlc, HID_TRANSPORT_PROTOCOL_REPORT)
+            && apple_mouse_battery_on_report(
+                &relay.battery,
+                &relay.link,
+                g_app_replay_battery_33,
+                sizeof(g_app_replay_battery_33)
+            )
+            && !apple_mouse_battery_offer(&relay.battery, &relay.link, 1U, 0U)
+            && (apple_mouse_battery_get(&relay.battery, &relay.link, payload, sizeof(payload))
+                == 0U),
+        message
+    );
+}
+
+static bool app_replay_test_mouse_battery_feature_only_descriptor(void) {
+    return app_replay_battery_withheld(
+        "06 00 ff 09 14 a1 01 85 90 15 00 26 ff 00 75 08 95 02 09 65 b1 02 c0",
+        "report 0x90 declared only as Feature is not presented"
+    );
+}
+
+static bool app_replay_test_mouse_battery_output_only_descriptor(void) {
+    return app_replay_battery_withheld(
+        "06 00 ff 09 14 a1 01 85 90 15 00 26 ff 00 75 08 95 02 09 65 91 02 c0",
+        "report 0x90 declared only as Output is not presented"
+    );
+}
+
+static bool app_replay_test_mouse_battery_wrong_size_descriptor(void) {
+    return app_replay_battery_withheld(
+               "06 00 ff 09 14 a1 01 85 90 15 00 26 ff 00 75 08 95 01 09 65 81 02 c0",
+               "an 8-bit Input report 0x90 is not presented"
+           )
+        && app_replay_battery_withheld(
+            "06 00 ff 09 14 a1 01 85 90 15 00 26 ff 00 75 08 95 03 09 65 81 02 c0",
+            "a 24-bit Input report 0x90 is not presented"
+        )
+        /* Sixteen bits in all, but half of them belong to report 0x91. */
+        && app_replay_battery_withheld(
+            "06 00 ff 09 14 a1 01 85 90 15 00 26 ff 00 75 08 95 01 09 65 81 02"
+            " 85 91 09 65 81 02 c0",
+            "Input bits of another report ID do not count"
+        )
+        /* 0x85 0x90 as the data of a Logical Maximum, not a Report ID. */
+        && app_replay_battery_withheld(
+            "06 00 ff 09 14 a1 01 85 91 15 00 26 85 90 75 08 95 02 09 65 81 02 c0",
+            "data bytes that look like the Report ID item do not count"
+        )
+        && app_replay_battery_withheld("", "a descriptor without report 0x90 presents nothing");
+}
+
+static bool app_replay_test_mouse_battery_split_input_descriptor(void) {
+    app_replay_battery_relay_t relay = {0};
+    uint8_t payload[2] = {0};
+    bool ok = app_replay_expect_true(
+        app_replay_battery_declared(g_app_replay_battery_tlc, HID_TRANSPORT_PROTOCOL_REPORT),
+        "status bits, constant padding and the charge byte add up to the report"
+    );
+
+    /* The same collection as a host's HID parser hands it back, with
+     * physical range and unit items in between. */
+    ok = ok
+        && app_replay_expect_true(
+            app_replay_battery_declared(
+                "06 00 ff 09 14 a1 01 85 90 05 85 09 61 09 44 09 46 15 00 25 01 75 01 95 03 81 02"
+                " 75 05 95 01 81 03 09 65 15 00 26 ff 00 36 01 fb 46 ff 04 55 0d 65 13 75 08 95 01"
+                " 81 02 c0",
+                HID_TRANSPORT_PROTOCOL_REPORT
+            ),
+            "other global items between the fields do not disturb the size"
+        );
+
+    ok = ok
+        && app_replay_expect_true(
+            app_replay_battery_declared(
+                "06 00 ff 09 14 a1 01 85 90 15 00 26 ff 00 75 08 95 02 09 65 81 02"
+                " 95 04 09 65 b1 02 95 01 09 65 91 02 c0",
+                HID_TRANSPORT_PROTOCOL_REPORT
+            ),
+            "Feature and Output fields under the same ID do not change its Input size"
+        )
+        /* The report is declared in two parts with report 0x91 in between. */
+        && app_replay_expect_true(
+            app_replay_battery_declared(
+                "06 00 ff 09 14 a1 01 85 90 15 00 26 ff 00 75 08 95 01 09 65 81 02"
+                " 85 91 09 65 81 02 85 90 09 65 81 02 c0",
+                HID_TRANSPORT_PROTOCOL_REPORT
+            ),
+            "Input items are summed per report ID across ID changes"
+        )
+        /* A Push/Pop scope with its own ID and sizes in the middle: the
+         * report's ID and the three-bit field size resume after the Pop. */
+        && app_replay_expect_true(
+            app_replay_battery_declared(
+                "06 00 ff 09 14 a1 01 85 90 15 00 25 01 75 01 95 03 09 61 81 02"
+                " a4 85 77 75 08 95 04 09 65 81 02 b4"
+                " 95 05 81 01 75 08 95 01 26 ff 00 09 65 81 02 c0",
+                HID_TRANSPORT_PROTOCOL_REPORT
+            ),
+            "globals are restored on Pop"
+        )
+        && app_replay_expect_true(
+            !app_replay_battery_declared(g_app_replay_battery_tlc, HID_TRANSPORT_PROTOCOL_BOOT),
+            "a descriptor replaced by a fallback declares nothing"
+        );
+
+    /* The same gate holds for both ways out: input report and GET_REPORT. */
+    ok = ok && app_replay_battery_relay_init(&relay, g_app_replay_battery_tlc);
+    (void)apple_mouse_battery_on_report(
+        &relay.battery,
+        &relay.link,
+        g_app_replay_battery_32_charging,
+        sizeof(g_app_replay_battery_32_charging)
+    );
+    ok = ok
+        && app_replay_expect_true(
+            apple_mouse_battery_offer(&relay.battery, &relay.link, 1U, 0U)
+                && (apple_mouse_battery_get(&relay.battery, &relay.link, payload, sizeof(payload))
+                    == 2U)
+                && (payload[0] == 0x03U)
+                && (payload[1] == 0x20U)
+                && (apple_mouse_battery_get(&relay.battery, &relay.link, payload, 1U) == 0U),
+            "the mouse's own descriptor lets the level out both ways, bytes unchanged"
+        );
+
+    relay.link.protocol_mode = HID_TRANSPORT_PROTOCOL_BOOT;
+    ok = ok
+        && app_replay_expect_true(
+            !apple_mouse_battery_offer(&relay.battery, &relay.link, 1U, 0U)
+                && (apple_mouse_battery_get(&relay.battery, &relay.link, payload, sizeof(payload))
+                    == 0U),
+            "under a fallback descriptor the level is withheld both ways"
+        );
+
+    /* The host still has the native descriptor, not the augmented one. */
+    relay.link.protocol_mode = HID_TRANSPORT_PROTOCOL_REPORT;
+    relay.link.presented_product_id = 0U;
+    return ok
+        && app_replay_expect_true(
+            apple_mouse_battery_get(&relay.battery, &relay.link, payload, sizeof(payload)) == 0U,
+            "the level waits for the descriptor served for this mouse"
+        );
+}
+
+static bool app_replay_test_mouse_battery_empty_and_zero(void) {
+    app_replay_battery_relay_t relay = {0};
+    uint8_t payload[2] = {0xAAU, 0xAAU};
+    bool ok = app_replay_battery_relay_init(&relay, g_app_replay_battery_tlc);
+
+    ok = ok
+        && app_replay_expect_true(
+            !apple_mouse_battery_due(&relay.battery, 1U, 0U)
+                && !apple_mouse_battery_offer(&relay.battery, &relay.link, 1U, 0U)
+                && (apple_mouse_battery_get(&relay.battery, &relay.link, payload, sizeof(payload))
+                    == 0U)
+                && (payload[0] == 0xAAU),
+            "with no level held there is no input report and no GET_REPORT payload"
+        );
+
+    ok = ok
+        && app_replay_expect_true(
+            apple_mouse_battery_on_report(
+                &relay.battery,
+                &relay.link,
+                g_app_replay_battery_zero,
+                sizeof(g_app_replay_battery_zero)
+            )
+                && apple_mouse_battery_offer(&relay.battery, &relay.link, 1U, 0U)
+                && (memcmp(
+                        relay.battery.report,
+                        g_app_replay_battery_zero,
+                        sizeof(g_app_replay_battery_zero)
+                    )
+                    == 0),
+            "a real 0% is presented as the report the mouse sent"
+        );
+
+    return ok
+        && app_replay_expect_true(
+            (apple_mouse_battery_get(&relay.battery, &relay.link, payload, sizeof(payload)) == 2U)
+                && (payload[0] == 0x00U)
+                && (payload[1] == 0x00U),
+            "a real 0% answers GET_REPORT with a two-byte payload"
+        );
+}
+
+static bool app_replay_test_mouse_battery_status_change(void) {
+    app_replay_battery_relay_t relay = {0};
+    uint16_t levels[4] = {0};
+    bool ok = app_replay_battery_relay_init(&relay, g_app_replay_battery_tlc);
+
+    app_replay_battery_usb_start();
+    (void)app_replay_battery_relay_report(
+        &relay,
+        g_app_replay_battery_32,
+        sizeof(g_app_replay_battery_32)
+    );
+    ok = ok
+        && app_replay_expect_true(
+            (app_replay_battery_host_reads(&relay, levels, 4U) == 1U) && (levels[0] == 0x0020U),
+            "the level reaches the host"
+        );
+
+    /* The charger is plugged in and pulled out; the percent stays. */
+    (void)app_replay_battery_relay_report(
+        &relay,
+        g_app_replay_battery_32_charging,
+        sizeof(g_app_replay_battery_32_charging)
+    );
+    ok = ok
+        && app_replay_expect_true(
+            (app_replay_battery_host_reads(&relay, levels, 4U) == 1U) && (levels[0] == 0x0320U),
+            "a change of the status byte alone reaches the host unmodified"
+        );
+
+    (void)app_replay_battery_relay_report(
+        &relay,
+        g_app_replay_battery_32,
+        sizeof(g_app_replay_battery_32)
+    );
+    return ok
+        && app_replay_expect_true(
+            (app_replay_battery_host_reads(&relay, levels, 4U) == 1U) && (levels[0] == 0x0020U),
+            "and so does the change back"
+        );
+}
+
+static bool app_replay_test_mouse_battery_reconnect_clears_cache(void) {
+    app_replay_battery_relay_t relay = {0};
+    uint16_t levels[4] = {0};
+    uint8_t payload[2] = {0};
+    bool ok = app_replay_battery_relay_init(&relay, g_app_replay_battery_tlc);
+
+    app_replay_battery_usb_start();
+    (void)app_replay_battery_relay_report(
+        &relay,
+        g_app_replay_battery_33,
+        sizeof(g_app_replay_battery_33)
+    );
+    ok = ok
+        && app_replay_expect_true(
+            app_replay_battery_host_reads(&relay, levels, 4U) == 1U,
+            "the first connection presents its level"
+        );
+
+    /* The mouse reconnects: a new connection starts from zeroed state, while
+     * the descriptor and the USB host session stay as they were. */
+    relay.battery = (apple_mouse_battery_t){0};
+    ok = ok
+        && app_replay_expect_true(
+            (app_replay_battery_host_reads(&relay, levels, 4U) == 0U)
+                && (apple_mouse_battery_get(&relay.battery, &relay.link, payload, sizeof(payload))
+                    == 0U),
+            "a new connection does not present the previous connection's level"
+        );
+
+    fake_tusb_host_mount();
+    ok = ok
+        && app_replay_expect_true(
+            app_replay_battery_host_reads(&relay, levels, 4U) == 0U,
+            "nor does a new host session bring it back"
+        );
+
+    (void)app_replay_battery_relay_report(
+        &relay,
+        g_app_replay_battery_32,
+        sizeof(g_app_replay_battery_32)
+    );
+    return ok
+        && app_replay_expect_true(
+            (app_replay_battery_host_reads(&relay, levels, 4U) == 1U) && (levels[0] == 0x0020U),
+            "the level the mouse sends after reconnecting is presented"
+        );
+}
+
+static bool app_replay_test_mouse_battery_retry_interval(void) {
+    /* Late enough that an unset retry time would compare as in the future. */
+    const uint32_t now_ms = 0x90000000U;
+    app_replay_battery_relay_t relay = {0};
+    bool ok = app_replay_battery_relay_init(&relay, g_app_replay_battery_tlc);
+
+    (void)apple_mouse_battery_on_report(
+        &relay.battery,
+        &relay.link,
+        g_app_replay_battery_33,
+        sizeof(g_app_replay_battery_33)
+    );
+    ok = ok
+        && app_replay_expect_true(
+            apple_mouse_battery_offer(&relay.battery, &relay.link, 1U, now_ms),
+            "a fresh level is offered at once, whatever the uptime"
+        );
+
+    apple_mouse_battery_offered(&relay.battery, false, 1U, now_ms);
+    ok = ok
+        && app_replay_expect_true(
+            !apple_mouse_battery_due(
+                &relay.battery,
+                1U,
+                now_ms + APP_REPLAY_BATTERY_RETRY_MS - 1U
+            ) && apple_mouse_battery_due(&relay.battery, 1U, now_ms + APP_REPLAY_BATTERY_RETRY_MS),
+            "a refused offer is retried after 50 ms"
+        );
+
+    /* A newer level does not wait out the interval of the one it replaces. */
+    (void)apple_mouse_battery_on_report(
+        &relay.battery,
+        &relay.link,
+        g_app_replay_battery_32,
+        sizeof(g_app_replay_battery_32)
+    );
+    ok = ok
+        && app_replay_expect_true(
+            apple_mouse_battery_offer(&relay.battery, &relay.link, 1U, now_ms + 1U),
+            "a newer level is offered at once"
+        );
+
+    apple_mouse_battery_offered(&relay.battery, true, 1U, now_ms + 1U);
+    return ok
+        && app_replay_expect_true(
+            !apple_mouse_battery_due(&relay.battery, 1U, now_ms + 1000U)
+                && apple_mouse_battery_due(&relay.battery, 2U, now_ms + 1000U),
+            "a delivered level is due again only in the next host session"
+        );
+}
+
+/* usb_runtime_send_in_report_now hands over or refuses; it never queues. */
+static bool app_replay_test_usb_runtime_send_now(void) {
+    uint8_t report[FAKE_TUSB_REPORT_MAX_LEN] = {0};
+    uint16_t report_len = 0U;
+    bool ok = true;
+
+    fake_tusb_reset();
+    (void)usb_runtime_init();
+    ok = ok
+        && app_replay_expect_true(
+            !usb_runtime_send_in_report_now(
+                0U,
+                g_app_replay_battery_33,
+                sizeof(g_app_replay_battery_33)
+            ),
+            "refused while no host has configured the device"
+        );
+
+    fake_tusb_host_mount();
+    ok = ok
+        && app_replay_expect_true(
+            !usb_runtime_send_in_report_now(0U, NULL, 3U)
+                && !usb_runtime_send_in_report_now(0U, g_app_replay_battery_33, 0U)
+                && usb_runtime_send_in_report_now(
+                    0U,
+                    g_app_replay_battery_33,
+                    sizeof(g_app_replay_battery_33)
+                )
+                && !usb_runtime_send_in_report_now(
+                    0U,
+                    g_app_replay_battery_32,
+                    sizeof(g_app_replay_battery_32)
+                ),
+            "an idle endpoint takes one report; a busy one refuses the next"
+        );
+
+    usb_runtime_poll();
+    ok = ok
+        && app_replay_expect_true(
+            fake_tusb_host_read(0U, report, &report_len)
+                && (report_len == sizeof(g_app_replay_battery_33))
+                && (memcmp(report, g_app_replay_battery_33, report_len) == 0)
+                && !fake_tusb_host_read(0U, report, &report_len),
+            "a refused report was not queued"
+        );
+
+    /* Queued input goes first, even once the endpoint is free again. */
+    (void)usb_runtime_send_in_report(
+        0U,
+        g_app_replay_battery_motion,
+        sizeof(g_app_replay_battery_motion),
+        NULL
+    );
+    (void)usb_runtime_send_in_report(
+        0U,
+        g_app_replay_battery_motion,
+        sizeof(g_app_replay_battery_motion),
+        NULL
+    );
+    (void)fake_tusb_host_read(0U, report, &report_len);
+    ok = ok
+        && app_replay_expect_true(
+            !usb_runtime_send_in_report_now(
+                0U,
+                g_app_replay_battery_33,
+                sizeof(g_app_replay_battery_33)
+            ),
+            "refused while other input is queued"
+        );
+
+    usb_runtime_poll();
+    (void)fake_tusb_host_read(0U, report, &report_len);
+    usb_runtime_request_reenumeration();
+    return ok
+        && app_replay_expect_true(
+            !usb_runtime_send_in_report_now(
+                0U,
+                g_app_replay_battery_33,
+                sizeof(g_app_replay_battery_33)
+            ),
+            "refused while a re-enumeration is pending"
+        );
+}
+
 int main(void) {
     static const app_replay_test_case_t test_cases[] = {
         {.name = "led_startup_cue_short", .fn = app_replay_test_led_startup_cue_short},
@@ -4015,6 +4979,31 @@ int main(void) {
         {.name = "mouse_descriptor", .fn = app_replay_test_mouse_descriptor},
         {.name = "mouse_merge_motion", .fn = app_replay_test_mouse_merge_motion},
         {.name = "mouse_merge_boundaries", .fn = app_replay_test_mouse_merge_boundaries},
+        {.name = "mouse_battery_before_open", .fn = app_replay_test_mouse_battery_before_open},
+        {.name = "mouse_battery_warm_reconnect_before_sdp",
+            .fn = app_replay_test_mouse_battery_warm_reconnect_before_sdp},
+        {.name = "mouse_battery_busy_endpoint_remount",
+            .fn = app_replay_test_mouse_battery_busy_endpoint_remount},
+        {.name = "mouse_battery_cold_identification",
+            .fn = app_replay_test_mouse_battery_cold_identification},
+        {.name = "mouse_battery_unknown_device",
+            .fn = app_replay_test_mouse_battery_unknown_device},
+        {.name = "mouse_battery_feature_only_descriptor",
+            .fn = app_replay_test_mouse_battery_feature_only_descriptor},
+        {.name = "mouse_battery_output_only_descriptor",
+            .fn = app_replay_test_mouse_battery_output_only_descriptor},
+        {.name = "mouse_battery_wrong_size_descriptor",
+            .fn = app_replay_test_mouse_battery_wrong_size_descriptor},
+        {.name = "mouse_battery_split_input_descriptor",
+            .fn = app_replay_test_mouse_battery_split_input_descriptor},
+        {.name = "mouse_battery_empty_and_zero",
+            .fn = app_replay_test_mouse_battery_empty_and_zero},
+        {.name = "mouse_battery_status_change", .fn = app_replay_test_mouse_battery_status_change},
+        {.name = "mouse_battery_reconnect_clears_cache",
+            .fn = app_replay_test_mouse_battery_reconnect_clears_cache},
+        {.name = "mouse_battery_retry_interval",
+            .fn = app_replay_test_mouse_battery_retry_interval},
+        {.name = "usb_runtime_send_now", .fn = app_replay_test_usb_runtime_send_now},
         {.name = "trackpad_recognition", .fn = app_replay_test_trackpad_recognition},
         {.name = "trackpad_pointer_motion", .fn = app_replay_test_trackpad_pointer_motion},
         {.name = "trackpad_two_finger_scroll", .fn = app_replay_test_trackpad_two_finger_scroll},

@@ -57,6 +57,9 @@ static uint32_t g_usb_runtime_reenum_resume_ms = 0U;
 static uint32_t g_usb_runtime_reenum_quiesce_until_ms = 0U;
 static uint32_t g_usb_runtime_attach_ms = 0U;
 static uint32_t g_usb_runtime_descriptor_activity_count = 0U;
+/* Monotonic since boot: a re-init must not make an old host session look
+ * current to a caller that remembered the count. */
+static uint32_t g_usb_runtime_mount_count = 0U;
 static usb_runtime_in_report_t g_usb_runtime_in_report_queue[USB_RUNTIME_IN_REPORT_QUEUE_SIZE] = {
     0
 };
@@ -174,11 +177,17 @@ static bool usb_runtime_queue_in_report(
     /* Only the last unsent packet is mutable. Never change an in-flight
      * transfer or move input across another interface's queued events. */
     if (merge != NULL && g_usb_runtime_in_report_queue_count != 0U) {
-        const uint8_t last = (uint8_t)((g_usb_runtime_in_report_queue_tail
-            + USB_RUNTIME_IN_REPORT_QUEUE_SIZE - 1U) % USB_RUNTIME_IN_REPORT_QUEUE_SIZE);
+        const uint8_t last =
+            (uint8_t)((g_usb_runtime_in_report_queue_tail + USB_RUNTIME_IN_REPORT_QUEUE_SIZE - 1U)
+                % USB_RUNTIME_IN_REPORT_QUEUE_SIZE);
         usb_runtime_in_report_t * prev = &g_usb_runtime_in_report_queue[last];
-        if (prev->interface_number == interface_number && prev->merge == merge
-            && prev->report_len == report_len && merge(prev->report, report, report_len)) {
+        if (prev->interface_number
+            == interface_number
+            && prev->merge
+            == merge
+            && prev->report_len
+            == report_len
+            && merge(prev->report, report, report_len)) {
             return true;
         }
     }
@@ -327,6 +336,30 @@ bool usb_runtime_send_in_report(
 #endif
 }
 
+bool usb_runtime_send_in_report_now(
+    uint8_t interface_number,
+    const uint8_t * report,
+    uint16_t report_len
+) {
+#ifdef APP_HAS_TINYUSB
+    if ((report == NULL) || (report_len == 0U) || (report_len > HID_TRANSPORT_REPORT_MAX_LEN)) {
+        return false;
+    }
+
+    /* Same refusals as usb_runtime_send_in_report; queued reports go first. */
+    if (g_usb_runtime_reenum_pending || (g_usb_runtime_in_report_queue_count != 0U)) {
+        return false;
+    }
+
+    return usb_runtime_try_send_in_report(interface_number, report, report_len);
+#else
+    (void)interface_number;
+    (void)report;
+    (void)report_len;
+    return false;
+#endif
+}
+
 void usb_runtime_request_reenumeration(void) {
 #ifdef APP_HAS_TINYUSB
     if (g_usb_runtime_reenum_pending) {
@@ -343,6 +376,21 @@ void usb_runtime_request_reenumeration(void) {
     g_usb_runtime_reenum_disconnected = false;
     g_usb_runtime_reenum_resume_ms = 0U;
     g_usb_runtime_reenum_quiesce_until_ms = platform_uptime_ms() + USB_RUNTIME_REENUM_QUIESCE_MS;
+#endif
+}
+
+#ifdef APP_HAS_TINYUSB
+/* TinyUSB calls this from tud_task() when the host sets a configuration. */
+void tud_mount_cb(void) {
+    g_usb_runtime_mount_count = g_usb_runtime_mount_count + 1U;
+}
+#endif
+
+uint32_t usb_runtime_mount_count(void) {
+#ifdef APP_HAS_TINYUSB
+    return g_usb_runtime_mount_count;
+#else
+    return 0U;
 #endif
 }
 

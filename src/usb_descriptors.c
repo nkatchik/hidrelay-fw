@@ -531,12 +531,13 @@ uint16_t tud_hid_get_report_cb(
     uint8_t * buffer,
     uint16_t reqlen
 ) {
-    (void)instance;
-    (void)report_id;
-    (void)report_type;
-    (void)buffer;
-    (void)reqlen;
-    return 0U;
+    return transport_stack_usb_get_report(
+        instance,
+        report_id,
+        (uint8_t)report_type,
+        buffer,
+        reqlen
+    );
 }
 
 void tud_hid_set_report_cb(

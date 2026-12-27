@@ -72,6 +72,15 @@ add_library(app_replay_core STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/led_ui.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/pair_db.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/usb_bridge.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/usb_runtime.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/fake_tinyusb/fake_tusb.c
+)
+
+# The real USB runtime, built against a fake TinyUSB the tests drive.
+set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/usb_runtime.c
+    PROPERTIES
+        COMPILE_DEFINITIONS APP_HAS_TINYUSB
 )
 
 target_compile_features(app_replay_core PRIVATE c_std_17)
@@ -84,6 +93,7 @@ target_compile_options(app_replay_core
 target_include_directories(app_replay_core
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/../include
+        ${CMAKE_CURRENT_SOURCE_DIR}/fake_tinyusb
 )
 
 add_executable(app_replay

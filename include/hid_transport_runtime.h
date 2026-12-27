@@ -75,6 +75,21 @@ const hid_transport_descriptor_t * hid_transport_runtime_classic_descriptor(
     const hid_transport_runtime_t * runtime,
     uint16_t hid_cid
 );
+/* Before the app consumes OPEN, the same Classic device may still own
+ * a warm interface under its old CID or no CID. Only the product hint is
+ * available then. A descriptor and USB route require the current CID too. */
+typedef struct {
+    uint16_t presented_product_id;
+    const hid_transport_descriptor_t * descriptor;
+    uint8_t interface_number;
+    uint8_t protocol_mode;
+} hid_transport_classic_binding_t;
+
+hid_transport_classic_binding_t hid_transport_runtime_classic_binding(
+    const hid_transport_runtime_t * runtime,
+    const pair_device_id_t * device_id,
+    uint16_t hid_cid
+);
 void hid_transport_runtime_forget_descriptor(
     hid_transport_runtime_t * runtime,
     const pair_device_id_t * device_id

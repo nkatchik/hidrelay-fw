@@ -3,6 +3,8 @@
 #include <stddef.h>
 #include <string.h>
 
+#include "hid_report_policy.h"
+
 /*
  * Wire-format reference: Linux hid-magicmouse (Magic Mouse 1 and 2).
  * https://github.com/torvalds/linux/blob/master/drivers/hid/hid-magicmouse.c
@@ -47,6 +49,185 @@ bool apple_mouse_is_vendor_report(
 ) {
     return (product_id == MOUSE_1 && report_id == MOUSE_1_INPUT)
         || (mouse_second_generation(product_id) && report_id == MOUSE_2_INPUT);
+}
+
+enum {
+    BATTERY_PAYLOAD_LEN = APPLE_MOUSE_BATTERY_REPORT_LEN - 1U,
+    BATTERY_RETRY_MS = 50U,
+};
+
+typedef enum {
+    BATTERY_OWNER_UNKNOWN,
+    BATTERY_OWNER_OTHER,
+    BATTERY_OWNER_MOUSE,
+} battery_owner_t;
+
+/*
+ * Whose reports these are. The resolved Device ID decides. Before SDP
+ * completes on a warm reconnect, the augmented descriptor still presented
+ * for this same device does: only Apple devices get one, and it records the
+ * product it was built for.
+ */
+static battery_owner_t battery_owner(
+    const apple_mouse_battery_link_t * link,
+    uint16_t * out_product_id
+) {
+    uint16_t product_id = 0U;
+
+    if (link == NULL) {
+        return BATTERY_OWNER_UNKNOWN;
+    }
+
+    if (link->id_valid) {
+        if (link->vendor_id != APPLE_VENDOR) {
+            return BATTERY_OWNER_OTHER;
+        }
+        product_id = link->product_id;
+    } else if (link->presented_product_id != 0U) {
+        product_id = link->presented_product_id;
+    } else {
+        return BATTERY_OWNER_UNKNOWN;
+    }
+
+    if (!mouse_second_generation(product_id)) {
+        return BATTERY_OWNER_OTHER;
+    }
+
+    *out_product_id = product_id;
+    return BATTERY_OWNER_MOUSE;
+}
+
+/*
+ * The one gate for giving the USB host a level, as an input report or as a
+ * GET_REPORT answer: the descriptor it was served is this mouse's augmented
+ * one, published as is and declaring the battery report as the two-byte
+ * Input report the relay would send. Under a fallback descriptor, or one
+ * that gives report 0x90 another shape, the bytes would mean something else.
+ */
+static bool battery_publishable(
+    const apple_mouse_battery_t * battery,
+    const apple_mouse_battery_link_t * link
+) {
+    uint16_t product_id = 0U;
+
+    return (battery != NULL)
+        && battery->captured
+        && (battery_owner(link, &product_id) == BATTERY_OWNER_MOUSE)
+        && (link->presented_product_id == product_id)
+        && hid_report_policy_publishes_input_report(
+            link->descriptor,
+            link->descriptor_len,
+            link->protocol_mode,
+            APPLE_MOUSE_BATTERY_REPORT_ID,
+            BATTERY_PAYLOAD_LEN * 8U
+        );
+}
+
+bool apple_mouse_is_battery_report(
+    const uint8_t * report,
+    uint16_t report_len
+) {
+    return (report != NULL)
+        && (report_len == APPLE_MOUSE_BATTERY_REPORT_LEN)
+        && (report[0] == APPLE_MOUSE_BATTERY_REPORT_ID);
+}
+
+bool apple_mouse_battery_on_report(
+    apple_mouse_battery_t * battery,
+    const apple_mouse_battery_link_t * link,
+    const uint8_t * report,
+    uint16_t report_len
+) {
+    uint16_t product_id = 0U;
+    const battery_owner_t owner = battery_owner(link, &product_id);
+
+    if ((battery == NULL)
+        || (owner == BATTERY_OWNER_OTHER)
+        || !apple_mouse_is_battery_report(report, report_len)) {
+        return false;
+    }
+
+    /* The latest level replaces one not delivered yet, and is worth an
+     * immediate attempt. */
+    (void)memcpy(battery->report, report, sizeof(battery->report));
+    battery->captured = true;
+    battery->unsent = true;
+    battery->backoff = false;
+    return owner == BATTERY_OWNER_MOUSE;
+}
+
+uint16_t apple_mouse_battery_get(
+    const apple_mouse_battery_t * battery,
+    const apple_mouse_battery_link_t * link,
+    uint8_t * out_payload,
+    uint16_t payload_cap
+) {
+    if ((out_payload == NULL)
+        || (payload_cap < BATTERY_PAYLOAD_LEN)
+        || !battery_publishable(battery, link)) {
+        return 0U;
+    }
+
+    (void)memcpy(out_payload, &battery->report[1], BATTERY_PAYLOAD_LEN);
+    return BATTERY_PAYLOAD_LEN;
+}
+
+bool apple_mouse_battery_due(
+    const apple_mouse_battery_t * battery,
+    uint32_t mount_count,
+    uint32_t now_ms
+) {
+    return (battery != NULL)
+        && battery->captured
+        && (battery->unsent || (battery->sent_mount_count != mount_count))
+        && !(battery->backoff && ((int32_t)(now_ms - battery->retry_ms) < 0));
+}
+
+bool apple_mouse_battery_offer(
+    apple_mouse_battery_t * battery,
+    const apple_mouse_battery_link_t * link,
+    uint32_t mount_count,
+    uint32_t now_ms
+) {
+    uint16_t product_id = 0U;
+
+    if (!apple_mouse_battery_due(battery, mount_count, now_ms)) {
+        return false;
+    }
+
+    if (battery_owner(link, &product_id) == BATTERY_OWNER_OTHER) {
+        /* A copy taken before the sender was identified: not a mouse. */
+        *battery = (apple_mouse_battery_t){0};
+        return false;
+    }
+
+    if (!battery_publishable(battery, link)) {
+        apple_mouse_battery_offered(battery, false, mount_count, now_ms);
+        return false;
+    }
+
+    return true;
+}
+
+void apple_mouse_battery_offered(
+    apple_mouse_battery_t * battery,
+    bool taken,
+    uint32_t mount_count,
+    uint32_t now_ms
+) {
+    if (battery == NULL) {
+        return;
+    }
+
+    if (taken) {
+        battery->unsent = false;
+        battery->backoff = false;
+        battery->sent_mount_count = mount_count;
+        return;
+    }
+
+    battery->backoff = true;
+    battery->retry_ms = now_ms + BATTERY_RETRY_MS;
 }
 
 bool apple_mouse_mt_enable_report(

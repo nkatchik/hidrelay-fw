@@ -41,6 +41,8 @@ enum {
     TRANSPORT_STACK_COD_MINOR_KEYBOARD_BIT = 0x40U,
     TRANSPORT_STACK_MT_ENABLE_RETRY_MS = 500U,
     TRANSPORT_STACK_MT_ENABLE_MAX_ATTEMPTS = 10U,
+    /* HID class report type in a USB GET_REPORT request. */
+    TRANSPORT_STACK_USB_REPORT_TYPE_INPUT = 1U,
 };
 
 static hid_transport_runtime_t g_transport_runtime = {0};
@@ -199,6 +201,7 @@ typedef struct {
     bool used;
     hci_con_handle_t con_handle;
     uint16_t hid_cid;
+    pair_device_id_t device_id;
     /*
      * USB Device ID (VID/PID) of this device, resolved from its SDP Device ID
      * (PnP Information) record after the HID connection opens. Drives
@@ -229,6 +232,9 @@ typedef struct {
     uint8_t mt_enable_payload[4];
     uint8_t mt_enable_payload_len;
     apple_mouse_state_t mouse_state;
+    /* Captured on the Bluetooth side, ahead of every queue that a USB
+     * re-enumeration empties; see apple_mouse.h for the rules. */
+    apple_mouse_battery_t mouse_battery;
 } transport_stack_classic_session_t;
 
 static uint8_t g_btstack_classic_hid_descriptor_storage[HID_TRANSPORT_DESCRIPTOR_MAX_LEN] = {0};
@@ -531,53 +537,47 @@ static void transport_stack_reset_classic_session(void) {
 
 static void transport_stack_remember_classic_session(
     uint16_t hid_cid,
-    hci_con_handle_t con_handle
+    hci_con_handle_t con_handle,
+    const pair_device_id_t * device_id
 ) {
-    uint8_t index = 0U;
+    transport_stack_classic_session_t * slot = NULL;
 
     if ((hid_cid == 0U) || (con_handle == HCI_CON_HANDLE_INVALID)) {
         return;
     }
 
-    for (index = 0U; index < TRANSPORT_STACK_MAX_USB_INTERFACE; index++) {
-        if (!g_btstack_classic_session[index].used) {
-            continue;
-        }
-
-        if ((g_btstack_classic_session[index].hid_cid == hid_cid)
-            || (g_btstack_classic_session[index].con_handle == con_handle)) {
-            /* A partial match means a new session reusing the slot, not the
-             * same one re-remembered; its resolved USB ID no longer applies. */
-            if ((g_btstack_classic_session[index].hid_cid != hid_cid)
-                || (g_btstack_classic_session[index].con_handle != con_handle)) {
-                g_btstack_classic_session[index].usb_id_valid = false;
-                g_btstack_classic_session[index].mouse_state = (apple_mouse_state_t){0};
-                g_btstack_classic_session[index].mt_enable_pending = false;
+    for (uint8_t i = 0U; i < TRANSPORT_STACK_MAX_USB_INTERFACE; ++i) {
+        transport_stack_classic_session_t * session = &g_btstack_classic_session[i];
+        if (!session->used) {
+            if (slot == NULL) {
+                slot = session;
             }
-            g_btstack_classic_session[index].hid_cid = hid_cid;
-            g_btstack_classic_session[index].con_handle = con_handle;
-            return;
-        }
-    }
-
-    for (index = 0U; index < TRANSPORT_STACK_MAX_USB_INTERFACE; index++) {
-        if (g_btstack_classic_session[index].used) {
             continue;
         }
 
-        g_btstack_classic_session[index].used = true;
-        g_btstack_classic_session[index].hid_cid = hid_cid;
-        g_btstack_classic_session[index].con_handle = con_handle;
-        g_btstack_classic_session[index].usb_id_valid = false;
-        return;
+        if ((session->hid_cid == hid_cid) || (session->con_handle == con_handle)) {
+            if ((session->hid_cid == hid_cid)
+                && (session->con_handle == con_handle)
+                && (memcmp(session->device_id.bytes, device_id->bytes, sizeof(device_id->bytes))
+                    == 0)) {
+                return;
+            }
+            slot = session;
+            break;
+        }
     }
 
-    g_btstack_classic_session[0].used = true;
-    g_btstack_classic_session[0].hid_cid = hid_cid;
-    g_btstack_classic_session[0].con_handle = con_handle;
-    g_btstack_classic_session[0].usb_id_valid = false;
-    g_btstack_classic_session[0].mouse_state = (apple_mouse_state_t){0};
-    g_btstack_classic_session[0].mt_enable_pending = false;
+    /* A reused slot must not inherit identification or a cached level.
+     * Save the address now, before the app processes the queued OPEN. */
+    if (slot == NULL) {
+        slot = &g_btstack_classic_session[0];
+    }
+    *slot = (transport_stack_classic_session_t){
+        .used = true,
+        .hid_cid = hid_cid,
+        .con_handle = con_handle,
+        .device_id = *device_id,
+    };
 }
 
 static void transport_stack_forget_classic_session_by_hid_cid(uint16_t hid_cid) {
@@ -662,6 +662,77 @@ static bool transport_stack_classic_session_usb_id(
         *out_product_id = session->usb_product_id;
     }
     return true;
+}
+
+/*
+ * Gather what the mouse battery rules need to know about this connection:
+ * its resolved identity, and what the USB host was served for it. Returns
+ * false, with the link still filled in, when no USB interface carries the
+ * connection yet.
+ */
+static bool transport_stack_mouse_battery_link(
+    const transport_stack_classic_session_t * session,
+    apple_mouse_battery_link_t * out_link,
+    uint8_t * out_interface_number
+) {
+    const hid_transport_classic_binding_t binding = hid_transport_runtime_classic_binding(
+        &g_transport_runtime,
+        &session->device_id,
+        session->hid_cid
+    );
+
+    *out_link = (apple_mouse_battery_link_t){
+        .id_valid = session->usb_id_valid,
+        .vendor_id = session->usb_vendor_id,
+        .product_id = session->usb_product_id,
+        .presented_product_id = binding.presented_product_id,
+    };
+    if (binding.descriptor == NULL) {
+        return false;
+    }
+
+    out_link->descriptor = binding.descriptor->bytes;
+    out_link->descriptor_len = binding.descriptor->len;
+    out_link->protocol_mode = binding.protocol_mode;
+    *out_interface_number = binding.interface_number;
+    return true;
+}
+
+/*
+ * Offer the held mouse battery level to the USB host. It goes straight to
+ * the endpoint or stays held: never through the shared input queue, where a
+ * newer level could not replace it. Called from transport_stack_poll, so a
+ * refused attempt (no descriptor for it yet, re-enumeration, host not
+ * mounted, endpoint busy) is simply retried after the retry interval.
+ */
+static void transport_stack_try_present_mouse_battery(transport_stack_classic_session_t * session) {
+    const uint32_t mount_count = usb_runtime_mount_count();
+    apple_mouse_battery_link_t link = {0};
+    uint8_t interface_number = 0U;
+    bool has_interface = false;
+
+    if ((session == NULL)
+        || !session->used
+        || !apple_mouse_battery_due(&session->mouse_battery, mount_count, g_btstack_now_ms)) {
+        return;
+    }
+
+    has_interface = transport_stack_mouse_battery_link(session, &link, &interface_number);
+    if (!apple_mouse_battery_offer(&session->mouse_battery, &link, mount_count, g_btstack_now_ms)) {
+        return;
+    }
+
+    apple_mouse_battery_offered(
+        &session->mouse_battery,
+        has_interface
+            && usb_runtime_send_in_report_now(
+                interface_number,
+                session->mouse_battery.report,
+                (uint16_t)sizeof(session->mouse_battery.report)
+            ),
+        mount_count,
+        g_btstack_now_ms
+    );
 }
 
 /*
@@ -1520,7 +1591,8 @@ static void transport_stack_emit_classic_open_event(uint8_t * packet) {
     (void)memcpy(event.device_id.bytes, device_addr, sizeof(event.device_id.bytes));
     transport_stack_remember_classic_session(
         event.hid_cid,
-        hid_subevent_connection_opened_get_con_handle(packet)
+        hid_subevent_connection_opened_get_con_handle(packet),
+        &event.device_id
     );
     (void)transport_stack_push_event(&event);
 }
@@ -1657,6 +1729,22 @@ static void transport_stack_emit_classic_report_event(uint8_t * packet) {
     }
 
     hid_cid = hid_subevent_report_get_hid_cid(packet);
+
+    /* A mouse battery level is state to hold, not input to forward. Only a
+     * report of that shape pays for the lookup. */
+    if (apple_mouse_is_battery_report(report, report_len)) {
+        transport_stack_classic_session_t * session =
+            transport_stack_classic_session_by_hid_cid(hid_cid);
+        apple_mouse_battery_link_t link = {0};
+        uint8_t interface_number = 0U;
+
+        if (session != NULL) {
+            (void)transport_stack_mouse_battery_link(session, &link, &interface_number);
+            if (apple_mouse_battery_on_report(&session->mouse_battery, &link, report, report_len)) {
+                return;
+            }
+        }
+    }
 
     uint16_t usb_vendor_id = 0U;
     uint16_t usb_product_id = 0U;
@@ -3196,6 +3284,7 @@ void transport_stack_poll(uint32_t now_ms) {
         for (session_index = 0U; session_index < TRANSPORT_STACK_MAX_USB_INTERFACE;
             session_index++) {
             transport_stack_try_send_mt_enable(&g_btstack_classic_session[session_index], false);
+            transport_stack_try_present_mouse_battery(&g_btstack_classic_session[session_index]);
         }
 
         if (g_apple_trackpad_hid_cid != 0U) {
@@ -3846,6 +3935,48 @@ static bool transport_stack_send_bt_report_locked(
 #endif
 }
 
+static uint16_t transport_stack_usb_get_report_locked(
+    uint8_t interface_number,
+    uint8_t report_id,
+    uint8_t report_type,
+    uint8_t * out_payload,
+    uint16_t payload_cap
+) {
+#ifdef APP_HAS_BTSTACK
+    hid_transport_usb_interface_plan_t plan = {0};
+    const transport_stack_classic_session_t * session = NULL;
+    apple_mouse_battery_link_t link = {0};
+    uint8_t session_interface_number = 0U;
+
+    if ((report_type != TRANSPORT_STACK_USB_REPORT_TYPE_INPUT)
+        || (report_id != APPLE_MOUSE_BATTERY_REPORT_ID)
+        || !hid_transport_runtime_usb_interface_plan_get(
+            &g_transport_runtime,
+            interface_number,
+            &plan
+        )
+        || (plan.bt_link_type != HID_TRANSPORT_BT_LINK_TYPE_CLASSIC)) {
+        return 0U;
+    }
+
+    session = transport_stack_classic_session_by_hid_cid(plan.hid_cid);
+    if ((session == NULL)
+        || !transport_stack_mouse_battery_link(session, &link, &session_interface_number)
+        || (session_interface_number != interface_number)) {
+        return 0U;
+    }
+
+    return apple_mouse_battery_get(&session->mouse_battery, &link, out_payload, payload_cap);
+#else
+    (void)interface_number;
+    (void)report_id;
+    (void)report_type;
+    (void)out_payload;
+    (void)payload_cap;
+    return 0U;
+#endif
+}
+
 static bool transport_stack_state_get_locked(transport_stack_state_t * out_state) {
     hid_transport_runtime_queue_state_t queue_state = {0};
 
@@ -3959,6 +4090,27 @@ bool transport_stack_send_usb_report(
     sent = transport_stack_send_usb_report_locked(interface_number, report, report_len);
     transport_stack_unlock();
     return sent;
+}
+
+uint16_t transport_stack_usb_get_report(
+    uint8_t interface_number,
+    uint8_t report_id,
+    uint8_t report_type,
+    uint8_t * out_payload,
+    uint16_t payload_cap
+) {
+    uint16_t payload_len = 0U;
+
+    transport_stack_lock();
+    payload_len = transport_stack_usb_get_report_locked(
+        interface_number,
+        report_id,
+        report_type,
+        out_payload,
+        payload_cap
+    );
+    transport_stack_unlock();
+    return payload_len;
 }
 
 bool transport_stack_send_bt_report(
