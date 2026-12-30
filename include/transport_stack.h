@@ -53,6 +53,18 @@ bool transport_stack_send_usb_report(
     const uint8_t * report,
     uint16_t report_len
 );
+/*
+ * Answer a USB GET_REPORT from state the relay holds for the device behind
+ * this interface. Writes the report payload without its ID and returns the
+ * payload length, or 0 when the relay holds nothing for that report.
+ */
+uint16_t transport_stack_usb_get_report(
+    uint8_t interface_number,
+    uint8_t report_id,
+    uint8_t report_type,
+    uint8_t * out_payload,
+    uint16_t payload_cap
+);
 bool transport_stack_send_bt_report(
     uint16_t hid_cid,
     uint8_t bt_link_type,

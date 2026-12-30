@@ -226,6 +226,35 @@ const hid_transport_descriptor_t * hid_transport_runtime_classic_descriptor(
     return NULL;
 }
 
+hid_transport_classic_binding_t hid_transport_runtime_classic_binding(
+    const hid_transport_runtime_t * runtime,
+    const pair_device_id_t * device_id,
+    uint16_t hid_cid
+) {
+    hid_transport_classic_binding_t binding = {0};
+
+    if ((runtime == NULL) || (hid_cid == 0U)) {
+        return binding;
+    }
+
+    for (uint8_t i = 0U; i < runtime->usb_interface_count; ++i) {
+        const hid_transport_usb_interface_plan_t * plan = &runtime->usb_interface_plan[i];
+        if ((plan->bt_link_type != HID_TRANSPORT_BT_LINK_TYPE_CLASSIC)
+            || !hid_transport_runtime_device_id_equal(&plan->device_id, device_id)) {
+            continue;
+        }
+
+        binding.presented_product_id = runtime->descriptor[i].product_id;
+        if (plan->hid_cid == hid_cid) {
+            binding.descriptor = &runtime->descriptor[i];
+            binding.interface_number = i;
+            binding.protocol_mode = plan->protocol_mode;
+        }
+        break;
+    }
+    return binding;
+}
+
 void hid_transport_runtime_forget_descriptor(
     hid_transport_runtime_t * runtime,
     const pair_device_id_t * device_id

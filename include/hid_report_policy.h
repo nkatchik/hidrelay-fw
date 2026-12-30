@@ -44,5 +44,20 @@ void hid_report_policy_decide(
     uint8_t protocol_mode,
     hid_report_policy_decision_t * out_decision
 );
+/*
+ * True when hid_report_policy_decide publishes this descriptor to the USB
+ * host as is, not a fallback, and it declares an Input report with this ID
+ * whose fields, padding included, add up to exactly payload_bits (the report
+ * without its ID byte). Feature and Output fields under the same ID do not
+ * count. Only then can the host interpret such a report from the relay.
+ * This parses the descriptor: not for a per-report path.
+ */
+bool hid_report_policy_publishes_input_report(
+    const uint8_t * descriptor,
+    uint16_t descriptor_len,
+    uint8_t protocol_mode,
+    uint8_t report_id,
+    uint16_t payload_bits
+);
 
 #endif

@@ -73,9 +73,24 @@ axes. Scrolling pauses while a button is held or multiple fingers touch
 the mouse. The relay does not generate momentum scrolling or gesture
 shortcuts.
 
-The USB-C Magic Mouse was tested with a Pico 2 W through a USB KVM on Windows
-and Ubuntu. The original Magic Mouse and Magic Mouse 2 (Lightning) are
-covered by replay tests only.
+For Magic Mouse 2 and USB-C Magic Mouse, the relay checks that the USB
+descriptor declares input report `0x90` with a two-byte payload. On Magic
+Mouse 2 this report appears in collection `FF00:0014` as
+`90 <status> <percent>`. The relay preserves both bytes and holds the latest
+report for each Bluetooth connection. It offers that report to the host on
+a new USB mount, including after a KVM switch. Hosts can also request the
+latest value with `GET_REPORT(Input, 0x90)`. No Bluetooth polling is needed.
+
+Before the first reading, `GET_REPORT` returns only the report ID. APIs
+that zero-pad the response and hide its length can show `90 00 00` for
+both an empty cache and a real 0% reading. An interrupt input report with
+these three bytes means 0%.
+
+The USB-C Magic Mouse and Magic Mouse 2 (Lightning) were tested with a Pico 2 W
+through a USB KVM on Windows and Ubuntu. Battery reporting was verified on
+the Lightning model. On Ubuntu, the percentage appeared in Power settings,
+but charging status could remain stale after a KVM switch until the next
+update. The original Magic Mouse is covered by replay tests only.
 
 ### Apple Magic Trackpad
 
