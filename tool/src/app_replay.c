@@ -4023,6 +4023,7 @@ static bool app_replay_battery_declared(
 typedef struct {
     apple_mouse_battery_t battery;
     apple_mouse_battery_link_t link;
+    hid_transport_usb_tx_t pending;
     uint8_t descriptor[320];
 } app_replay_battery_relay_t;
 
@@ -4057,11 +4058,19 @@ static bool app_replay_battery_relay_report(
         return true;
     }
 
-    (void)usb_runtime_send_in_report(0U, report, report_len, NULL);
+    /* main.c keeps a refused report outside the USB runtime's queue. */
+    if (!relay->pending.valid
+        && (report_len <= sizeof(relay->pending.report))
+        && !usb_runtime_send_in_report(0U, report, report_len, NULL)) {
+        relay->pending.valid = true;
+        relay->pending.report_len = report_len;
+        (void)memcpy(relay->pending.report, report, report_len);
+    }
     return false;
 }
 
 static void app_replay_battery_relay_poll(app_replay_battery_relay_t * relay) {
+    usb_runtime_poll();
     const uint32_t mount_count = usb_runtime_mount_count();
     const uint32_t now_ms = platform_uptime_ms();
 
@@ -4078,7 +4087,15 @@ static void app_replay_battery_relay_poll(app_replay_battery_relay_t * relay) {
         );
     }
 
-    usb_runtime_poll();
+    hid_transport_usb_tx_t * pending = &relay->pending;
+    if (pending->valid) {
+        const bool consumed = apple_mouse_is_battery_report(pending->report, pending->report_len)
+            && apple_mouse_battery_is_owner(&relay->link);
+        if (consumed
+            || usb_runtime_send_in_report(0U, pending->report, pending->report_len, NULL)) {
+            pending->valid = false;
+        }
+    }
 }
 
 /* Run relay and USB without a host reading the endpoint. */
@@ -4393,6 +4410,98 @@ static bool app_replay_test_mouse_battery_cold_identification(void) {
             (app_replay_battery_host_reads(&relay, levels, 4U) == 1U) && (levels[0] == 0x0020U),
             "after the re-enumeration the host reads the latest level once"
         );
+}
+
+static bool app_replay_test_mouse_battery_pending_reset(void) {
+    app_replay_battery_relay_t relay = {0};
+    uint16_t level = 0U;
+    if (!app_replay_battery_relay_init(&relay, g_app_replay_battery_tlc)) {
+        return false;
+    }
+
+    app_replay_battery_usb_start();
+    (void)app_replay_battery_relay_report(
+        &relay,
+        g_app_replay_battery_33,
+        sizeof(g_app_replay_battery_33)
+    );
+    fake_tusb_host_reset_pending();
+    app_replay_battery_relay_poll(&relay);
+    if (!app_replay_expect_true(
+            !fake_tusb_tx_attempted_during_reset() && !tud_mounted() && relay.battery.unsent,
+            "service the pending reset before attempting battery IN"
+        )) {
+        return false;
+    }
+
+    fake_tusb_host_mount();
+    return app_replay_expect_true(
+        (app_replay_battery_host_reads(&relay, &level, 1U) == 1U) && (level == 33U),
+        "the next host receives the held level once"
+    );
+}
+
+/* The first attempt fails before SDP, while USB is unmounted. The retry
+ * happens after identification, possibly after a newer level was captured. */
+static bool app_replay_battery_pending_before_sdp(
+    bool newer,
+    uint16_t vendor_id
+) {
+    app_replay_battery_relay_t relay = {0};
+    uint16_t levels[2] = {0};
+    if (!app_replay_battery_relay_init(&relay, g_app_replay_battery_tlc)) {
+        return false;
+    }
+    const apple_mouse_battery_link_t identified = relay.link;
+    relay.link = (apple_mouse_battery_link_t){0};
+    fake_tusb_reset();
+    (void)usb_runtime_init();
+    (void)app_replay_battery_relay_report(
+        &relay,
+        g_app_replay_battery_33,
+        sizeof(g_app_replay_battery_33)
+    );
+    if (!app_replay_expect_true(
+            relay.pending.valid && relay.battery.captured,
+            "the unidentified sender has both a pending report and a cached copy"
+        )) {
+        return false;
+    }
+
+    relay.link = identified;
+    relay.link.vendor_id = vendor_id;
+    if (newer) {
+        (void)app_replay_battery_relay_report(
+            &relay,
+            g_app_replay_battery_32_charging,
+            sizeof(g_app_replay_battery_32_charging)
+        );
+    }
+    fake_tusb_host_mount();
+    const uint8_t count = app_replay_battery_host_reads(&relay, levels, 2U);
+    uint8_t payload[2] = {0};
+    const uint16_t len =
+        apple_mouse_battery_get(&relay.battery, &relay.link, payload, sizeof(payload));
+    if (vendor_id == APP_REPLAY_BATTERY_APPLE) {
+        if (!app_replay_expect_true(
+                (len == 2U) && (((uint16_t)payload[0] << 8U | payload[1]) == levels[0]),
+                "GET_REPORT agrees with the current interrupt report after retry"
+            )) {
+            return false;
+        }
+    } else if (!app_replay_expect_true(len == 0U, "another vendor's report is only forwarded")) {
+        return false;
+    }
+    return app_replay_expect_true(
+        !relay.pending.valid && (count == 1U) && (levels[0] == (newer ? 0x0320U : 33U)),
+        "mount delivers exactly one current report and clears the pending slot"
+    );
+}
+
+static bool app_replay_test_mouse_battery_pending_before_sdp(void) {
+    return app_replay_battery_pending_before_sdp(false, APP_REPLAY_BATTERY_APPLE)
+        && app_replay_battery_pending_before_sdp(true, APP_REPLAY_BATTERY_APPLE)
+        && app_replay_battery_pending_before_sdp(false, 0x046DU);
 }
 
 static bool app_replay_test_mouse_battery_unknown_device(void) {
@@ -4986,6 +5095,9 @@ int main(void) {
             .fn = app_replay_test_mouse_battery_busy_endpoint_remount},
         {.name = "mouse_battery_cold_identification",
             .fn = app_replay_test_mouse_battery_cold_identification},
+        {.name = "mouse_battery_pending_reset", .fn = app_replay_test_mouse_battery_pending_reset},
+        {.name = "mouse_battery_pending_before_sdp",
+            .fn = app_replay_test_mouse_battery_pending_before_sdp},
         {.name = "mouse_battery_unknown_device",
             .fn = app_replay_test_mouse_battery_unknown_device},
         {.name = "mouse_battery_feature_only_descriptor",

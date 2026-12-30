@@ -11,11 +11,14 @@ typedef struct {
 
 static bool g_fake_tusb_attached = false;
 static bool g_fake_tusb_mounted = false;
+static bool g_fake_tusb_reset_pending = false;
+static bool g_fake_tusb_tx_attempted_during_reset = false;
 static uint32_t g_fake_tusb_uptime_ms = 0U;
 static fake_tusb_endpoint_t g_fake_tusb_endpoint[FAKE_TUSB_INTERFACE_COUNT] = {0};
 
 static void fake_tusb_bus_reset(void) {
     (void)memset(g_fake_tusb_endpoint, 0, sizeof(g_fake_tusb_endpoint));
+    g_fake_tusb_reset_pending = false;
     g_fake_tusb_mounted = false;
 }
 
@@ -29,6 +32,9 @@ bool tusb_init(void) {
 }
 
 void tud_task(void) {
+    if (g_fake_tusb_reset_pending) {
+        fake_tusb_bus_reset();
+    }
 }
 
 bool tud_mounted(void) {
@@ -68,6 +74,11 @@ bool tud_hid_n_report(
 ) {
     (void)report_id;
 
+    if (g_fake_tusb_reset_pending) {
+        g_fake_tusb_tx_attempted_during_reset = true;
+        return false;
+    }
+
     if (!tud_hid_n_ready(instance) || (report == NULL) || (len > FAKE_TUSB_REPORT_MAX_LEN)) {
         return false;
     }
@@ -80,8 +91,18 @@ bool tud_hid_n_report(
 
 void fake_tusb_reset(void) {
     fake_tusb_bus_reset();
+    g_fake_tusb_tx_attempted_during_reset = false;
     g_fake_tusb_attached = false;
     g_fake_tusb_uptime_ms = 0U;
+}
+
+void fake_tusb_host_reset_pending(void) {
+    (void)memset(g_fake_tusb_endpoint, 0, sizeof(g_fake_tusb_endpoint));
+    g_fake_tusb_reset_pending = true;
+}
+
+bool fake_tusb_tx_attempted_during_reset(void) {
+    return g_fake_tusb_tx_attempted_during_reset;
 }
 
 void fake_tusb_host_mount(void) {

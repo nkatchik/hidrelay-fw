@@ -68,10 +68,7 @@ typedef enum {
  * for this same device does: only Apple devices get one, and it records the
  * product it was built for.
  */
-static battery_owner_t battery_owner(
-    const apple_mouse_battery_link_t * link,
-    uint16_t * out_product_id
-) {
+static battery_owner_t battery_owner(const apple_mouse_battery_link_t * link) {
     uint16_t product_id = 0U;
 
     if (link == NULL) {
@@ -89,12 +86,11 @@ static battery_owner_t battery_owner(
         return BATTERY_OWNER_UNKNOWN;
     }
 
-    if (!mouse_second_generation(product_id)) {
-        return BATTERY_OWNER_OTHER;
-    }
+    return mouse_second_generation(product_id) ? BATTERY_OWNER_MOUSE : BATTERY_OWNER_OTHER;
+}
 
-    *out_product_id = product_id;
-    return BATTERY_OWNER_MOUSE;
+bool apple_mouse_battery_is_owner(const apple_mouse_battery_link_t * link) {
+    return battery_owner(link) == BATTERY_OWNER_MOUSE;
 }
 
 /*
@@ -108,12 +104,10 @@ static bool battery_publishable(
     const apple_mouse_battery_t * battery,
     const apple_mouse_battery_link_t * link
 ) {
-    uint16_t product_id = 0U;
-
     return (battery != NULL)
         && battery->captured
-        && (battery_owner(link, &product_id) == BATTERY_OWNER_MOUSE)
-        && (link->presented_product_id == product_id)
+        && apple_mouse_battery_is_owner(link)
+        && (!link->id_valid || (link->presented_product_id == link->product_id))
         && hid_report_policy_publishes_input_report(
             link->descriptor,
             link->descriptor_len,
@@ -138,8 +132,7 @@ bool apple_mouse_battery_on_report(
     const uint8_t * report,
     uint16_t report_len
 ) {
-    uint16_t product_id = 0U;
-    const battery_owner_t owner = battery_owner(link, &product_id);
+    const battery_owner_t owner = battery_owner(link);
 
     if ((battery == NULL)
         || (owner == BATTERY_OWNER_OTHER)
@@ -189,13 +182,11 @@ bool apple_mouse_battery_offer(
     uint32_t mount_count,
     uint32_t now_ms
 ) {
-    uint16_t product_id = 0U;
-
     if (!apple_mouse_battery_due(battery, mount_count, now_ms)) {
         return false;
     }
 
-    if (battery_owner(link, &product_id) == BATTERY_OWNER_OTHER) {
+    if (battery_owner(link) == BATTERY_OWNER_OTHER) {
         /* A copy taken before the sender was identified: not a mouse. */
         *battery = (apple_mouse_battery_t){0};
         return false;

@@ -113,6 +113,9 @@ bool apple_mouse_is_battery_report(
     const uint8_t * report,
     uint16_t report_len
 );
+/* Recheck ownership when forwarding a battery-shaped report that may
+ * have entered the input queue before identification. */
+bool apple_mouse_battery_is_owner(const apple_mouse_battery_link_t * link);
 /*
  * Take in an input report (without the Bluetooth header). True means it is
  * this mouse's battery level, now held here: do not forward it. A report of

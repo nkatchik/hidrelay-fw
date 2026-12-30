@@ -40,6 +40,9 @@ enum {
 
 /* Detached from any host, endpoints idle, uptime zero. */
 void fake_tusb_reset(void);
+/* The controller has reset, but the stack still reports ready until tud_task. */
+void fake_tusb_host_reset_pending(void);
+bool fake_tusb_tx_attempted_during_reset(void);
 /* A host resets the bus -- reports in flight are lost -- and configures the
  * device. Also what a KVM switch looks like from the device. */
 void fake_tusb_host_mount(void);

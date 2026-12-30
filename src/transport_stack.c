@@ -698,6 +698,30 @@ static bool transport_stack_mouse_battery_link(
     return true;
 }
 
+/* Both GET_REPORT and queued input must refer to the current Classic
+ * connection on this interface, even if a CID has been reused. */
+static const apple_mouse_battery_t * transport_stack_mouse_battery_for_interface(
+    uint8_t interface_number,
+    apple_mouse_battery_link_t * link
+) {
+    hid_transport_usb_interface_plan_t plan = {0};
+    uint8_t bound_interface = 0U;
+
+    if (!hid_transport_runtime_usb_interface_plan_get(&g_transport_runtime, interface_number, &plan)
+        || (plan.bt_link_type != HID_TRANSPORT_BT_LINK_TYPE_CLASSIC)) {
+        return NULL;
+    }
+
+    const transport_stack_classic_session_t * session =
+        transport_stack_classic_session_by_hid_cid(plan.hid_cid);
+    if ((session == NULL)
+        || !transport_stack_mouse_battery_link(session, link, &bound_interface)
+        || (bound_interface != interface_number)) {
+        return NULL;
+    }
+    return &session->mouse_battery;
+}
+
 /*
  * Offer the held mouse battery level to the USB host. It goes straight to
  * the endpoint or stays held: never through the shared input queue, where a
@@ -3284,7 +3308,6 @@ void transport_stack_poll(uint32_t now_ms) {
         for (session_index = 0U; session_index < TRANSPORT_STACK_MAX_USB_INTERFACE;
             session_index++) {
             transport_stack_try_send_mt_enable(&g_btstack_classic_session[session_index], false);
-            transport_stack_try_present_mouse_battery(&g_btstack_classic_session[session_index]);
         }
 
         if (g_apple_trackpad_hid_cid != 0U) {
@@ -3306,6 +3329,19 @@ void transport_stack_poll(uint32_t now_ms) {
 
     platform_hang_checkpoint_main(8U);
     usb_runtime_poll();
+
+#ifdef APP_HAS_BTSTACK
+    /* Service pending bus resets before trusting endpoint readiness. Keep
+     * tud_task outside the stack lock, then recheck the live sessions. */
+    platform_hang_checkpoint_main(7U);
+    transport_stack_lock();
+    if (g_btstack_available) {
+        for (uint8_t i = 0U; i < TRANSPORT_STACK_MAX_USB_INTERFACE; ++i) {
+            transport_stack_try_present_mouse_battery(&g_btstack_classic_session[i]);
+        }
+    }
+    transport_stack_unlock();
+#endif
 }
 
 static void transport_stack_set_usb_plan_locked(
@@ -3814,6 +3850,19 @@ static bool transport_stack_send_usb_report_locked(
     uint8_t remapped_report[HID_TRANSPORT_REPORT_MAX_LEN] = {0};
     uint16_t remapped_report_len = 0U;
 
+#ifdef APP_HAS_BTSTACK
+    /* Before SDP the same report was cached and forwarded. A pending copy
+     * can outlive re-enumeration in main.c. Consume it without overwriting
+     * the possibly newer cache or blocking the next input report. */
+    if (apple_mouse_is_battery_report(report, report_len)) {
+        apple_mouse_battery_link_t link = {0};
+        if ((transport_stack_mouse_battery_for_interface(interface_number, &link) != NULL)
+            && apple_mouse_battery_is_owner(&link)) {
+            return true;
+        }
+    }
+#endif
+
     if (!hid_transport_runtime_remap_bt_to_usb(
             &g_transport_runtime,
             interface_number,
@@ -3943,30 +3992,16 @@ static uint16_t transport_stack_usb_get_report_locked(
     uint16_t payload_cap
 ) {
 #ifdef APP_HAS_BTSTACK
-    hid_transport_usb_interface_plan_t plan = {0};
-    const transport_stack_classic_session_t * session = NULL;
     apple_mouse_battery_link_t link = {0};
-    uint8_t session_interface_number = 0U;
 
     if ((report_type != TRANSPORT_STACK_USB_REPORT_TYPE_INPUT)
-        || (report_id != APPLE_MOUSE_BATTERY_REPORT_ID)
-        || !hid_transport_runtime_usb_interface_plan_get(
-            &g_transport_runtime,
-            interface_number,
-            &plan
-        )
-        || (plan.bt_link_type != HID_TRANSPORT_BT_LINK_TYPE_CLASSIC)) {
+        || (report_id != APPLE_MOUSE_BATTERY_REPORT_ID)) {
         return 0U;
     }
 
-    session = transport_stack_classic_session_by_hid_cid(plan.hid_cid);
-    if ((session == NULL)
-        || !transport_stack_mouse_battery_link(session, &link, &session_interface_number)
-        || (session_interface_number != interface_number)) {
-        return 0U;
-    }
-
-    return apple_mouse_battery_get(&session->mouse_battery, &link, out_payload, payload_cap);
+    const apple_mouse_battery_t * battery =
+        transport_stack_mouse_battery_for_interface(interface_number, &link);
+    return apple_mouse_battery_get(battery, &link, out_payload, payload_cap);
 #else
     (void)interface_number;
     (void)report_id;
